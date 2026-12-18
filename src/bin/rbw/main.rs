@@ -204,11 +204,20 @@ enum Opt {
             The editor to use is determined  by the value of the \
             $VISUAL or $EDITOR environment variables. The first line \
             will be saved as the password and the remainder will be saved \
-            as a note."
+            as a note.\n\n\
+            With --field, the editor has only the value of that custom \
+            field. Without a terminal, the new text is read from standard \
+            input instead."
     )]
     Edit {
         #[command(flatten)]
         find_args: FindArgs,
+        #[arg(
+            long,
+            help = "Set this custom field, which is added as a hidden \
+                field if the entry doesn't have it"
+        )]
+        field: Option<String>,
     },
 
     #[command(about = "Remove a given entry", visible_alias = "rm")]
@@ -443,12 +452,21 @@ fn main() {
                 ty,
             )
         }
-        Opt::Edit { find_args } => commands::edit(
-            find_args.needle,
-            find_args.user.as_deref(),
-            find_args.folder.as_deref(),
-            find_args.ignorecase,
-        ),
+        Opt::Edit { find_args, field } => match field {
+            Some(field) => commands::edit_field(
+                find_args.needle,
+                find_args.user.as_deref(),
+                find_args.folder.as_deref(),
+                find_args.ignorecase,
+                &field,
+            ),
+            None => commands::edit(
+                find_args.needle,
+                find_args.user.as_deref(),
+                find_args.folder.as_deref(),
+                find_args.ignorecase,
+            ),
+        },
         Opt::Remove { find_args } => commands::remove(
             find_args.needle,
             find_args.user.as_deref(),

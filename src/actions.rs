@@ -193,6 +193,18 @@ fn add_once(
     Ok(())
 }
 
+pub fn edit_field(
+    access_token: &str,
+    refresh_token: &str,
+    id: &str,
+    edit: &crate::api::FieldEdit,
+) -> Result<(Option<String>, ())> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.edit_field(access_token, id, edit)
+    })
+}
+
 pub fn edit(
     access_token: &str,
     refresh_token: &str,
