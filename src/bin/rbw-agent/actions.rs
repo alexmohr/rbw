@@ -762,8 +762,19 @@ async fn needed_prompt(
 
 // names come from the vault, which other people may be able to write to
 fn printable(s: &str, max: usize) -> String {
-    let mut out: String =
-        s.chars().filter(|c| !c.is_control()).take(max).collect();
+    // line separators and bidi controls could make the text look like
+    // another part of the prompt
+    let mut out: String = s
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(max)
+        .collect();
     if s.chars().count() > max {
         out.push_str("...");
     }
@@ -1200,4 +1211,16 @@ pub async fn find_ssh_private_key(
     }
 
     Err(anyhow::anyhow!("No matching private key found"))
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn printable_drops_what_could_fake_the_prompt() {
+        assert_eq!(printable("a\nb\u{2028}c\u{202e}d\u{2066}", 10), "abcd");
+        assert_eq!(printable("abc", 3), "abc");
+        assert_eq!(printable("abcd", 3), "abc...");
+    }
 }

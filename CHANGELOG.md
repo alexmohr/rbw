@@ -32,6 +32,8 @@
   failed, and no longer turns off master password reprompt for the entry.
 * The lock timeout now also counts the time the machine was asleep.
 * A request that the agent can't parse is no longer written to its log.
+* Percent signs in text shown by pinentry, such as entry names, are escaped
+  instead of being decoded by it.
 
 ## [1.15.0] - 2025-12-31
 

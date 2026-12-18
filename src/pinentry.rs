@@ -54,18 +54,18 @@ pub async fn getpin(
         .map_err(|source| Error::WriteStdin { source })?;
     ncommands += 1;
     stdin
-        .write_all(format!("SETPROMPT {prompt}\n").as_bytes())
+        .write_all(format!("SETPROMPT {}\n", escape(prompt)).as_bytes())
         .await
         .map_err(|source| Error::WriteStdin { source })?;
     ncommands += 1;
     stdin
-        .write_all(format!("SETDESC {desc}\n").as_bytes())
+        .write_all(format!("SETDESC {}\n", escape(desc)).as_bytes())
         .await
         .map_err(|source| Error::WriteStdin { source })?;
     ncommands += 1;
     if let Some(err) = err {
         stdin
-            .write_all(format!("SETERROR {err}\n").as_bytes())
+            .write_all(format!("SETERROR {}\n", escape(err)).as_bytes())
             .await
             .map_err(|source| Error::WriteStdin { source })?;
         ncommands += 1;
@@ -95,6 +95,14 @@ pub async fn getpin(
         .map_err(|source| Error::PinentryWait { source })?;
 
     Ok(crate::locked::Password::new(buf))
+}
+
+// pinentry decodes percent escapes, and a raw newline would start another
+// command, so text that comes from elsewhere can't be sent as it is
+fn escape(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
 }
 
 async fn read_password<R>(
@@ -209,6 +217,13 @@ fn percent_decode(buf: &mut [u8]) -> usize {
     }
 
     write_idx
+}
+
+#[test]
+fn test_escape() {
+    assert_eq!(escape("plain text"), "plain text");
+    assert_eq!(escape("a\nGETPIN\r"), "a%0AGETPIN%0D");
+    assert_eq!(escape("100%0Afake"), "100%250Afake");
 }
 
 #[test]
