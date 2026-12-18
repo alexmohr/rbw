@@ -37,11 +37,9 @@ impl Timeout {
                     (_, Event::Request(Action::Set(dur))) => {
                         stream.insert(
                             Streams::Timer,
-                            futures_util::stream::once(tokio::time::sleep(
-                                dur,
-                            ))
-                            .map(|()| Event::Timer)
-                            .boxed(),
+                            futures_util::stream::once(sleep_wall_clock(dur))
+                                .map(|()| Event::Timer)
+                                .boxed(),
                         );
                     }
                     (_, Event::Request(Action::Clear)) => {
@@ -62,5 +60,21 @@ impl Timeout {
 
     pub fn clear(&self) {
         self.req_w.send(Action::Clear).unwrap();
+    }
+}
+
+// tokio's timers don't advance while the machine is suspended, which would
+// leave the agent unlocked for the rest of the timeout after a wakeup. the
+// wall clock keeps going, so check it once a second instead
+async fn sleep_wall_clock(dur: std::time::Duration) {
+    let start = std::time::SystemTime::now();
+    loop {
+        match start.elapsed() {
+            Ok(elapsed) if elapsed < dur => {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            // done, or the clock went backwards: lock, to be safe
+            _ => break,
+        }
     }
 }
