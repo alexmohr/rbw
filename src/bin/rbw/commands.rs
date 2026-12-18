@@ -1932,6 +1932,50 @@ pub fn remove(
     Ok(())
 }
 
+pub fn reprompt(
+    name: Needle,
+    username: Option<&str>,
+    folder: Option<&str>,
+    ignore_case: bool,
+) -> anyhow::Result<()> {
+    unlock()?;
+
+    let mut db = load_db()?;
+    let access_token = db.access_token.as_ref().unwrap();
+    let refresh_token = db.refresh_token.as_ref().unwrap();
+
+    let desc = format!(
+        "{}{}",
+        username.map_or_else(String::new, |s| format!("{s}@")),
+        name
+    );
+
+    let entry =
+        find_encrypted_entry(&db, name, username, folder, ignore_case)
+            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+    // the name can match a part of another one, so show what was found
+    let found = decrypt_search_cipher(&entry, false)?.display_name();
+
+    let (access_token, changed) =
+        rbw::actions::enable_reprompt(access_token, refresh_token, &entry.id)
+            .with_context(|| format!("failed to change '{found}'"))?;
+    if let Some(access_token) = access_token {
+        db.access_token = Some(access_token);
+        save_db(&db)?;
+    }
+
+    // the agent only asks for entries that it saw the setting for
+    crate::actions::sync()?;
+
+    if changed {
+        println!("turned on master password reprompt for '{found}'");
+    } else {
+        println!("master password reprompt was already on for '{found}'");
+    }
+
+    Ok(())
+}
+
 pub fn history(
     name: Needle,
     username: Option<&str>,
@@ -2036,15 +2080,28 @@ fn version_or_quit() -> anyhow::Result<u32> {
 
 fn find_entry(
     db: &rbw::db::Db,
-    mut needle: Needle,
+    needle: Needle,
     username: Option<&str>,
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<(rbw::db::Entry, DecryptedCipher)> {
+    let entry =
+        find_encrypted_entry(db, needle, username, folder, ignore_case)?;
+    let decrypted_entry = decrypt_cipher(&entry)?;
+    Ok((entry, decrypted_entry))
+}
+
+fn find_encrypted_entry(
+    db: &rbw::db::Db,
+    mut needle: Needle,
+    username: Option<&str>,
+    folder: Option<&str>,
+    ignore_case: bool,
+) -> anyhow::Result<rbw::db::Entry> {
     if let Needle::Uuid(uuid, s) = needle {
         for cipher in &db.entries {
             if uuid::Uuid::parse_str(&cipher.id) == Ok(uuid) {
-                return Ok((cipher.clone(), decrypt_cipher(cipher)?));
+                return Ok(cipher.clone());
             }
         }
         needle = Needle::Name(s);
@@ -2060,8 +2117,7 @@ fn find_entry(
         .collect::<anyhow::Result<_>>()?;
     let (entry, _) =
         find_entry_raw(&ciphers, &needle, username, folder, ignore_case)?;
-    let decrypted_entry = decrypt_cipher(&entry)?;
-    Ok((entry, decrypted_entry))
+    Ok(entry)
 }
 
 fn find_entry_raw(

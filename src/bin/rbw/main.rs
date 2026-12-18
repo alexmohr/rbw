@@ -217,6 +217,18 @@ enum Opt {
         find_args: FindArgs,
     },
 
+    #[command(
+        about = "Turn on master password reprompt for a given entry",
+        long_about = "Turn on master password reprompt for a given entry\n\n\
+            From then on, the agent asks for the master password before it \
+            releases a secret of this entry. Only the official clients can \
+            turn it off again."
+    )]
+    Reprompt {
+        #[command(flatten)]
+        find_args: FindArgs,
+    },
+
     #[command(about = "View the password history for a given entry")]
     History {
         #[command(flatten)]
@@ -258,6 +270,7 @@ impl Opt {
             Self::Generate { .. } => "generate".to_string(),
             Self::Edit { .. } => "edit".to_string(),
             Self::Remove { .. } => "remove".to_string(),
+            Self::Reprompt { .. } => "reprompt".to_string(),
             Self::History { .. } => "history".to_string(),
             Self::Lock => "lock".to_string(),
             Self::Purge => "purge".to_string(),
@@ -437,6 +450,12 @@ fn main() {
             find_args.ignorecase,
         ),
         Opt::Remove { find_args } => commands::remove(
+            find_args.needle,
+            find_args.user.as_deref(),
+            find_args.folder.as_deref(),
+            find_args.ignorecase,
+        ),
+        Opt::Reprompt { find_args } => commands::reprompt(
             find_args.needle,
             find_args.user.as_deref(),
             find_args.folder.as_deref(),
