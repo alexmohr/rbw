@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+## Added
+
+* `rbw-agent` asks for the master password before releasing a secret.
+  Entries can be exempted in the root-owned
+  `/etc/rbw/policy.json`, which can also pin the server urls and the
+  pinentry program. See "Asking before releasing secrets" in the README.
+  `rbw purge` and `rbw login` are needed once after upgrading.
+
+## Changed
+
+* `rbw search` only looks at notes and custom fields with `--notes`, which
+  makes the agent ask for permission once.
+* The prompt for the master password says which program caused it.
+* `rbw remove` moves the entry to the trash instead of deleting it for good.
+* `rbw edit` refuses entries that have their own encryption key, which it
+  used to make unreadable.
+* `git-credential-rbw` only looks up the url, and no longer falls back to
+  entries whose name contains part of the host name.
+* Cipherstrings without a MAC are no longer accepted.
+* Key derivation settings weaker than the server ever allowed are refused.
+
+## Fixed
+
+* Master password reprompt could be skipped by removing the MAC from an
+  encrypted value, and did not cover notes, custom fields and the password
+  history.
+* `rbw edit` no longer erases the password or notes when decrypting them
+  failed, and no longer turns off master password reprompt for the entry.
+* The lock timeout now also counts the time the machine was asleep.
+* A request that the agent can't parse is no longer written to its log.
+
 ## [1.15.0] - 2025-12-31
 
 ## Added
