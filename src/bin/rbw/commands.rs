@@ -1,6 +1,7 @@
-use std::{fmt::Write as _, io::Write as _, os::unix::ffi::OsStrExt as _};
+use std::{io::Write as _, os::unix::ffi::OsStrExt as _};
 
 use anyhow::Context as _;
+use is_terminal::IsTerminal as _;
 
 // The default number of seconds the generated TOTP
 // code lasts for before a new one must be generated
@@ -1787,98 +1788,20 @@ pub fn edit(
             "couldn't decrypt '{desc}', not editing it"
         ));
     }
-    // the agent encrypts with the user's or organization's key: an entry
-    // with its own key would end up with values it can't read
-    if entry.key.is_some() {
-        return Err(anyhow::anyhow!(
-            "'{desc}' has its own encryption key, which rbw can't edit yet"
-        ));
+    let mut notes = decrypted.notes.unwrap_or_default();
+    if !notes.is_empty() {
+        notes.push('\n');
     }
-
-    let (data, fields, notes, history) = match &decrypted.data {
+    // the first line is the password, which notes don't have
+    let (contents, help, first_line) = match &decrypted.data {
         DecryptedData::Login { password, .. } => {
-            let mut contents =
-                format!("{}\n", password.as_deref().unwrap_or(""));
-            if let Some(notes) = decrypted.notes {
-                write!(contents, "\n{notes}\n").unwrap();
-            }
-
-            let contents = rbw::edit::edit(&contents, HELP_PW)?;
-
-            let (password, notes) = parse_editor(&contents);
-            let password = password
-                .map(|password| {
-                    crate::actions::encrypt(
-                        &password,
-                        None,
-                        entry.org_id.as_deref(),
-                    )
-                })
-                .transpose()?;
-            let notes = notes
-                .map(|notes| {
-                    crate::actions::encrypt(
-                        &notes,
-                        None,
-                        entry.org_id.as_deref(),
-                    )
-                })
-                .transpose()?;
-            let mut history = entry.history.clone();
-            let rbw::db::EntryData::Login {
-                username: entry_username,
-                password: entry_password,
-                uris: entry_uris,
-                totp: entry_totp,
-            } = &entry.data
-            else {
-                unreachable!();
-            };
-
-            if let Some(prev_password) = entry_password.clone() {
-                let new_history_entry = rbw::db::HistoryEntry {
-                    last_used_date: format!(
-                        "{}",
-                        humantime::format_rfc3339(
-                            std::time::SystemTime::now()
-                        )
-                    ),
-                    password: prev_password,
-                };
-                history.insert(0, new_history_entry);
-            }
-
-            let data = rbw::db::EntryData::Login {
-                username: entry_username.clone(),
-                password,
-                uris: entry_uris.clone(),
-                totp: entry_totp.clone(),
-            };
-            (data, entry.fields, notes, history)
+            let password = password.as_deref().unwrap_or("");
+            let separator = if notes.is_empty() { "" } else { "\n" };
+            (format!("{password}\n{separator}{notes}"), HELP_PW, "")
         }
         DecryptedData::SecureNote => {
-            let data = rbw::db::EntryData::SecureNote {};
-
-            let editor_content = decrypted.notes.map_or_else(
-                || "\n".to_string(),
-                |notes| format!("{notes}\n"),
-            );
-            let contents = rbw::edit::edit(&editor_content, HELP_NOTES)?;
-
-            // prepend blank line to be parsed as pw by `parse_editor`
-            let (_, notes) = parse_editor(&format!("\n{contents}\n"));
-
-            let notes = notes
-                .map(|notes| {
-                    crate::actions::encrypt(
-                        &notes,
-                        None,
-                        entry.org_id.as_deref(),
-                    )
-                })
-                .transpose()?;
-
-            (data, entry.fields, notes, entry.history)
+            let empty = if notes.is_empty() { "\n" } else { "" };
+            (format!("{empty}{notes}"), HELP_NOTES, "\n")
         }
         _ => {
             return Err(anyhow::anyhow!(
@@ -1886,20 +1809,54 @@ pub fn edit(
             ));
         }
     };
+    let edited = rbw::edit::edit(&contents, help)?;
+    // most likely a script that didn't mean to: in the editor, someone
+    // would have seen that everything is gone
+    if edited.trim().is_empty() && !std::io::stdin().is_terminal() {
+        return Err(anyhow::anyhow!("no input, not editing '{desc}'"));
+    }
 
-    if let (Some(access_token), ()) = rbw::actions::edit(
-        access_token,
-        refresh_token,
-        &entry.id,
-        entry.org_id.as_deref(),
-        &entry.name,
-        &data,
-        &fields,
-        notes.as_deref(),
-        entry.folder_id.as_deref(),
-        &history,
-        entry.master_password_reprompt,
-    )? {
+    // compared with what the editor was given, since parsing drops some of
+    // it, such as lines of the notes that start with '#'
+    let (old_password, old_notes) =
+        parse_editor(&format!("{first_line}{contents}"));
+    let (password, notes) = parse_editor(&format!("{first_line}{edited}"));
+    let encrypt = |value: Option<String>| {
+        value
+            .map(|value| {
+                crate::actions::encrypt(
+                    &value,
+                    entry.key.as_deref(),
+                    entry.org_id.as_deref(),
+                )
+            })
+            .transpose()
+    };
+    let encrypted_password = match &entry.data {
+        rbw::db::EntryData::Login { password, .. } => password.clone(),
+        _ => None,
+    };
+    let is_login = matches!(entry.data, rbw::db::EntryData::Login { .. });
+    let edit = rbw::api::CipherEdit {
+        key: entry.key.clone(),
+        password: if is_login && password != old_password {
+            encrypt(password)?
+        } else {
+            encrypted_password.clone()
+        },
+        notes: if notes == old_notes {
+            entry.notes.clone()
+        } else {
+            encrypt(notes)?
+        },
+        old_password: encrypted_password,
+        old_notes: entry.notes.clone(),
+    };
+
+    if let (Some(access_token), ()) =
+        rbw::actions::edit(access_token, refresh_token, &entry.id, &edit)
+            .with_context(|| format!("failed to change '{desc}'"))?
+    {
         db.access_token = Some(access_token);
         save_db(&db)?;
     }

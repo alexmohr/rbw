@@ -760,36 +760,20 @@ struct CiphersPostReq {
     identity: Option<CipherIdentity>,
     #[serde(rename = "secureNote")]
     secure_note: Option<CipherSecureNote>,
+    // vaultwarden refuses requests without it
+    #[serde(rename = "encryptedFor")]
+    encrypted_for: serde_json::Value,
 }
 
-#[derive(serde::Serialize, Debug)]
-struct CiphersPutReq {
-    #[serde(rename = "type")]
-    ty: u32, // XXX what are the valid types?
-    #[serde(rename = "folderId")]
-    folder_id: Option<String>,
-    #[serde(rename = "organizationId")]
-    organization_id: Option<String>,
-    name: String,
-    notes: Option<String>,
-    login: Option<CipherLogin>,
-    card: Option<CipherCard>,
-    identity: Option<CipherIdentity>,
-    fields: Vec<CipherField>,
-    #[serde(rename = "secureNote")]
-    secure_note: Option<CipherSecureNote>,
-    #[serde(rename = "passwordHistory")]
-    password_history: Vec<CiphersPutReqHistory>,
-    // sent back as it was: the server takes a missing value for "off"
-    reprompt: CipherRepromptType,
-}
-
-#[derive(serde::Serialize, Debug)]
-struct CiphersPutReqHistory {
-    #[serde(rename = "LastUsedDate")]
-    last_used_date: String,
-    #[serde(rename = "Password")]
-    password: String,
+/// The encrypted values that `rbw edit` can change, before and after. A value
+/// that stays the same has to be the same cipherstring in both.
+#[derive(Debug)]
+pub struct CipherEdit {
+    pub key: Option<String>,
+    pub old_password: Option<String>,
+    pub old_notes: Option<String>,
+    pub password: Option<String>,
+    pub notes: Option<String>,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -1213,6 +1197,7 @@ impl Client {
             card: None,
             identity: None,
             secure_note: None,
+            encrypted_for: self.user_id(access_token)?,
         };
         match data {
             crate::db::EntryData::Login {
@@ -1323,152 +1308,12 @@ impl Client {
         &self,
         access_token: &str,
         id: &str,
-        org_id: Option<&str>,
-        name: &str,
-        data: &crate::db::EntryData,
-        fields: &[crate::db::Field],
-        notes: Option<&str>,
-        folder_uuid: Option<&str>,
-        history: &[crate::db::HistoryEntry],
-        reprompt: CipherRepromptType,
+        edit: &CipherEdit,
     ) -> Result<()> {
-        let mut req = CiphersPutReq {
-            ty: match data {
-                crate::db::EntryData::Login { .. } => 1,
-                crate::db::EntryData::SecureNote => 2,
-                crate::db::EntryData::Card { .. } => 3,
-                crate::db::EntryData::Identity { .. } => 4,
-                crate::db::EntryData::SshKey { .. } => unreachable!(),
-            },
-            folder_id: folder_uuid.map(std::string::ToString::to_string),
-            organization_id: org_id.map(std::string::ToString::to_string),
-            name: name.to_string(),
-            notes: notes.map(std::string::ToString::to_string),
-            login: None,
-            card: None,
-            identity: None,
-            secure_note: None,
-            fields: fields
-                .iter()
-                .map(|field| CipherField {
-                    ty: field.ty,
-                    name: field.name.clone(),
-                    value: field.value.clone(),
-                    linked_id: field.linked_id,
-                })
-                .collect(),
-            password_history: history
-                .iter()
-                .map(|entry| CiphersPutReqHistory {
-                    last_used_date: entry.last_used_date.clone(),
-                    password: entry.password.clone(),
-                })
-                .collect(),
-            reprompt,
-        };
-        match data {
-            crate::db::EntryData::Login {
-                username,
-                password,
-                totp,
-                uris,
-            } => {
-                let uris = if uris.is_empty() {
-                    None
-                } else {
-                    Some(
-                        uris.iter()
-                            .map(|s| CipherLoginUri {
-                                uri: Some(s.uri.clone()),
-                                match_type: s.match_type,
-                            })
-                            .collect(),
-                    )
-                };
-                req.login = Some(CipherLogin {
-                    username: username.clone(),
-                    password: password.clone(),
-                    totp: totp.clone(),
-                    uris,
-                });
-            }
-            crate::db::EntryData::Card {
-                cardholder_name,
-                number,
-                brand,
-                exp_month,
-                exp_year,
-                code,
-            } => {
-                req.card = Some(CipherCard {
-                    cardholder_name: cardholder_name.clone(),
-                    number: number.clone(),
-                    brand: brand.clone(),
-                    exp_month: exp_month.clone(),
-                    exp_year: exp_year.clone(),
-                    code: code.clone(),
-                });
-            }
-            crate::db::EntryData::Identity {
-                title,
-                first_name,
-                middle_name,
-                last_name,
-                address1,
-                address2,
-                address3,
-                city,
-                state,
-                postal_code,
-                country,
-                phone,
-                email,
-                ssn,
-                license_number,
-                passport_number,
-                username,
-            } => {
-                req.identity = Some(CipherIdentity {
-                    title: title.clone(),
-                    first_name: first_name.clone(),
-                    middle_name: middle_name.clone(),
-                    last_name: last_name.clone(),
-                    address1: address1.clone(),
-                    address2: address2.clone(),
-                    address3: address3.clone(),
-                    city: city.clone(),
-                    state: state.clone(),
-                    postal_code: postal_code.clone(),
-                    country: country.clone(),
-                    phone: phone.clone(),
-                    email: email.clone(),
-                    ssn: ssn.clone(),
-                    license_number: license_number.clone(),
-                    passport_number: passport_number.clone(),
-                    username: username.clone(),
-                });
-            }
-            crate::db::EntryData::SecureNote => {
-                req.secure_note = Some(CipherSecureNote {});
-            }
-            crate::db::EntryData::SshKey { .. } => unreachable!(),
-        }
-        let client = reqwest::blocking::Client::new();
-        let res = client
-            .put(self.api_url(&format!("/ciphers/{id}")))
-            .header("Authorization", format!("Bearer {access_token}"))
-            .json(&req)
-            .send()
-            .map_err(|source| Error::Reqwest { source })?;
-        match res.status() {
-            reqwest::StatusCode::OK => Ok(()),
-            reqwest::StatusCode::UNAUTHORIZED => {
-                Err(Error::RequestUnauthorized)
-            }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
-        }
+        self.update_cipher(access_token, id, |cipher| {
+            apply_edit(cipher, edit)
+        })?;
+        Ok(())
     }
 
     pub fn remove(&self, access_token: &str, id: &str) -> Result<()> {
@@ -1491,23 +1336,38 @@ impl Client {
     }
 
     /// Returns false if it was already on.
-    ///
-    /// Works on the json as the server sent it and not on `db::Entry`, which
-    /// doesn't have everything: saving that would erase passkeys, for example.
     pub fn enable_reprompt(
         &self,
         access_token: &str,
         id: &str,
     ) -> Result<bool> {
+        self.update_cipher(access_token, id, enable_reprompt)
+    }
+
+    /// Returns false if there was nothing to change.
+    ///
+    /// Works on the json as the server sent it and not on `db::Entry`, which
+    /// doesn't have everything: saving that would erase passkeys, for example.
+    fn update_cipher(
+        &self,
+        access_token: &str,
+        id: &str,
+        change: impl FnOnce(&mut JsonMap) -> Result<bool>,
+    ) -> Result<bool> {
         let path = format!("/ciphers/{id}");
-        let before = self.get_json(access_token, &path)?;
-        let Some(mut req) = reprompt_req(&before)? else {
+        let mut cipher = self.get_json(access_token, &path)?;
+        // without these, the entry is in a format that this code doesn't know
+        if !["name", "revisionDate"].iter().all(|name| {
+            cipher.get(*name).is_some_and(serde_json::Value::is_string)
+        }) {
+            return Err(Error::EntryNotSupported {
+                reason: "the server sent it in an unknown format".to_string(),
+            });
+        }
+        if !change(&mut cipher)? {
             return Ok(false);
-        };
-        // vaultwarden refuses requests without it
-        let profile = self.get_json(access_token, "/accounts/profile")?;
-        let user_id = profile.get("id").cloned().unwrap_or_default();
-        req.insert("encryptedFor".to_string(), user_id);
+        }
+        let req = update_req(&cipher, self.user_id(access_token)?);
 
         let client = reqwest::blocking::Client::new();
         let res = client
@@ -1528,8 +1388,13 @@ impl Client {
             }
         }
 
-        check_reprompt_saved(&before, &self.get_json(access_token, &path)?)?;
+        check_saved(&cipher, &self.get_json(access_token, &path)?)?;
         Ok(true)
+    }
+
+    fn user_id(&self, access_token: &str) -> Result<serde_json::Value> {
+        let profile = self.get_json(access_token, "/accounts/profile")?;
+        Ok(profile.get("id").cloned().unwrap_or_default())
     }
 
     fn get_json(&self, access_token: &str, path: &str) -> Result<JsonMap> {
@@ -1658,22 +1523,16 @@ impl Client {
 
 type JsonMap = serde_json::Map<String, serde_json::Value>;
 
-/// The request that turns on reprompt, or None if it is already on.
-fn reprompt_req(cipher: &JsonMap) -> Result<Option<JsonMap>> {
+fn enable_reprompt(cipher: &mut JsonMap) -> Result<bool> {
     let unsupported = |reason: &str| Error::EntryNotSupported {
         reason: reason.to_string(),
     };
-
-    // without these, the entry is in a format that this code doesn't know
-    let (Some(reprompt), Some(revision_date), true) = (
-        cipher.get("reprompt").and_then(serde_json::Value::as_u64),
-        cipher.get("revisionDate").filter(|date| date.is_string()),
-        cipher.get("name").is_some_and(serde_json::Value::is_string),
-    ) else {
-        return Err(unsupported("the server sent it in an unknown format"));
-    };
-    if reprompt != 0 {
-        return Ok(None);
+    match cipher.get("reprompt").and_then(serde_json::Value::as_u64) {
+        Some(0) => {}
+        Some(_) => return Ok(false),
+        None => {
+            return Err(unsupported("the server didn't send the setting"));
+        }
     }
     if cipher.get("organizationId").is_some_and(|id| !id.is_null()) {
         return Err(unsupported(
@@ -1681,11 +1540,83 @@ fn reprompt_req(cipher: &JsonMap) -> Result<Option<JsonMap>> {
              for all of its members",
         ));
     }
+    cipher.insert("reprompt".to_string(), 1.into());
+    Ok(true)
+}
 
+fn apply_edit(cipher: &mut JsonMap, edit: &CipherEdit) -> Result<bool> {
+    let login = cipher.get("login");
+    let current = [
+        cipher.get("key"),
+        cipher.get("notes"),
+        login.and_then(|login| login.get("password")),
+    ]
+    .map(|value| value.and_then(serde_json::Value::as_str));
+    // the new values were made from the local copy: with another key they
+    // would be unreadable, and a newer password would be lost
+    if current
+        != [
+            edit.key.as_deref(),
+            edit.old_notes.as_deref(),
+            edit.old_password.as_deref(),
+        ]
+    {
+        return Err(Error::EntryOutdated);
+    }
+
+    if edit.notes == edit.old_notes && edit.password == edit.old_password {
+        return Ok(false);
+    }
+    if edit.notes != edit.old_notes {
+        cipher.insert("notes".to_string(), edit.notes.clone().into());
+    }
+    if edit.password != edit.old_password {
+        let Some(login) = cipher
+            .get_mut("login")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return Err(Error::EntryNotSupported {
+                reason: "it can't have a password".to_string(),
+            });
+        };
+        let now =
+            humantime::format_rfc3339_micros(std::time::SystemTime::now())
+                .to_string();
+        login.insert("password".to_string(), edit.password.clone().into());
+        login.insert("passwordRevisionDate".to_string(), now.clone().into());
+        if let Some(old_password) = &edit.old_password {
+            let entry = serde_json::json!({
+                "lastUsedDate": now,
+                "password": old_password,
+            });
+            match cipher
+                .get_mut("passwordHistory")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                Some(history) => history.insert(0, entry),
+                None => {
+                    cipher.insert(
+                        "passwordHistory".to_string(),
+                        vec![entry].into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn update_req(cipher: &JsonMap, user_id: serde_json::Value) -> JsonMap {
     let mut req = cipher.clone();
-    req.insert("reprompt".to_string(), 1.into());
+    // vaultwarden refuses requests without it
+    req.insert("encryptedFor".to_string(), user_id);
     // lets the server refuse if the entry was changed in the meantime
-    req.insert("lastKnownRevisionDate".to_string(), revision_date.clone());
+    if let Some(revision_date) = cipher.get("revisionDate") {
+        req.insert(
+            "lastKnownRevisionDate".to_string(),
+            revision_date.clone(),
+        );
+    }
     // requests have these in a different format than responses. The server
     // keeps attachments that are not mentioned.
     req.remove("attachments");
@@ -1699,46 +1630,51 @@ fn reprompt_req(cipher: &JsonMap) -> Result<Option<JsonMap>> {
             login.remove("uri");
         }
     }
-    Ok(Some(req))
+    req
 }
 
-fn check_reprompt_saved(before: &JsonMap, after: &JsonMap) -> Result<()> {
+fn check_saved(expected: &JsonMap, stored: &JsonMap) -> Result<()> {
     let comparable = |cipher: &JsonMap| {
         let mut cipher = cipher.clone();
-        for name in ["reprompt", "revisionDate", "data"] {
-            cipher.remove(name);
-        }
-        // the download links are different in every response
-        if let Some(attachments) = cipher
-            .get_mut("attachments")
-            .and_then(serde_json::Value::as_array_mut)
+        cipher.remove("revisionDate");
+        cipher.remove("data");
+        // the download links are different in every response, and servers
+        // write dates with a different precision
+        for (list, name) in
+            [("attachments", "url"), ("passwordHistory", "lastUsedDate")]
         {
-            for attachment in attachments {
-                if let Some(attachment) = attachment.as_object_mut() {
-                    attachment.remove("url");
-                }
+            for item in cipher
+                .get_mut(list)
+                .and_then(serde_json::Value::as_array_mut)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_object_mut)
+            {
+                item.remove(name);
             }
+        }
+        if let Some(login) = cipher
+            .get_mut("login")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            login.remove("passwordRevisionDate");
         }
         cipher
     };
-    let (old, new) = (comparable(before), comparable(after));
-    let fields: std::collections::BTreeSet<&str> = old
+    let (expected, stored) = (comparable(expected), comparable(stored));
+    let fields: std::collections::BTreeSet<&str> = expected
         .keys()
-        .chain(new.keys())
-        .filter(|name| old.get(*name) != new.get(*name))
+        .chain(stored.keys())
+        .filter(|name| expected.get(*name) != stored.get(*name))
         .map(String::as_str)
         .collect();
-    if !fields.is_empty() {
-        return Err(Error::EntryChanged {
+    if fields.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::EntryNotSaved {
             fields: fields.into_iter().collect::<Vec<_>>().join(", "),
-        });
+        })
     }
-    if after.get("reprompt").and_then(serde_json::Value::as_u64) != Some(1) {
-        return Err(Error::EntryNotSupported {
-            reason: "the server did not save it".to_string(),
-        });
-    }
-    Ok(())
 }
 
 async fn find_free_port(bottom: u16, top: u16) -> Result<u16> {
@@ -2065,7 +2001,7 @@ mod test {
                 "(login)",
             ),
             (|c| c["key"] = Value::Null, "(key)"),
-            (|c| c["reprompt"] = json!(0), "did not save"),
+            (|c| c["reprompt"] = json!(0), "(reprompt)"),
         ];
         for (damage, message) in cases {
             let (client, _requests) = serve(cipher(), damage);
@@ -2091,6 +2027,70 @@ mod test {
                 Err(Error::EntryNotSupported { .. })
             ));
             assert!(requests.try_iter().all(|body| body.is_none()));
+        }
+    }
+
+    fn edit() -> CipherEdit {
+        CipherEdit {
+            key: Some("2.entry-key".to_string()),
+            old_password: Some("2.password".to_string()),
+            old_notes: Some("2.notes".to_string()),
+            password: Some("2.password".to_string()),
+            notes: Some("2.notes".to_string()),
+        }
+    }
+
+    #[test]
+    fn edit_changes_only_password_and_notes() {
+        let (client, requests) = serve(cipher(), |_| {});
+        client.edit("good", ID, &edit()).unwrap();
+        assert_eq!(requests.try_iter().flatten().count(), 0);
+
+        let change = CipherEdit {
+            password: Some("2.new".to_string()),
+            notes: None,
+            ..edit()
+        };
+        client.edit("good", ID, &change).unwrap();
+        let req = requests.try_iter().flatten().next().unwrap();
+        let date = req["login"]["passwordRevisionDate"].clone();
+        assert!(date.is_string());
+        let mut expected = cipher();
+        expected["notes"] = Value::Null;
+        expected["login"]["password"] = json!("2.new");
+        expected["login"]["passwordRevisionDate"] = date.clone();
+        expected["passwordHistory"] =
+            json!([{"lastUsedDate": date, "password": "2.password"}]);
+        expected["lastKnownRevisionDate"] = cipher()["revisionDate"].clone();
+        expected["encryptedFor"] = json!(USER_ID);
+        expected.as_object_mut().unwrap().remove("attachments");
+        expected["login"].as_object_mut().unwrap().remove("uri");
+        assert_eq!(req, expected);
+    }
+
+    #[test]
+    fn edit_refuses_an_outdated_copy() {
+        let outdated = [
+            CipherEdit {
+                key: None,
+                ..edit()
+            },
+            CipherEdit {
+                old_password: Some("2.older".to_string()),
+                ..edit()
+            },
+            CipherEdit {
+                old_notes: None,
+                ..edit()
+            },
+        ];
+        for edit in outdated {
+            let (client, requests) = serve(cipher(), |_| {});
+            assert!(matches!(
+                client.edit("good", ID, &edit),
+                Err(Error::EntryOutdated)
+            ));
+            assert_eq!(requests.try_iter().flatten().count(), 0);
         }
     }
 

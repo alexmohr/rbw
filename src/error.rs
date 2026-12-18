@@ -59,14 +59,20 @@ pub enum Error {
         res: std::process::ExitStatus,
     },
 
+    #[error("can't change the entry: {reason}")]
+    EntryNotSupported { reason: String },
+
     #[error(
-        "the server changed more than master password reprompt ({fields}), \
+        "the server stored something else than what was sent ({fields}), \
          check the entry in Bitwarden"
     )]
-    EntryChanged { fields: String },
+    EntryNotSaved { fields: String },
 
-    #[error("can't turn on master password reprompt: {reason}")]
-    EntryNotSupported { reason: String },
+    #[error(
+        "the entry was changed on the server in the meantime, run \
+         `rbw sync` and try again"
+    )]
+    EntryOutdated,
 
     #[error("failed to expand with hkdf")]
     HkdfExpand,

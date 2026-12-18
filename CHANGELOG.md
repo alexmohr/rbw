@@ -17,8 +17,8 @@
   master password reprompt.
 * The prompt for the master password says which program caused it.
 * `rbw remove` moves the entry to the trash instead of deleting it for good.
-* `rbw edit` refuses entries that have their own encryption key, which it
-  used to make unreadable.
+* `rbw edit` refuses empty input from something other than a terminal, which
+  used to erase the password and the notes.
 * `git-credential-rbw` only looks up the url, and no longer falls back to
   entries whose name contains part of the host name.
 * Cipherstrings without a MAC are no longer accepted.
@@ -31,6 +31,11 @@
   history.
 * `rbw edit` no longer erases the password or notes when decrypting them
   failed, and no longer turns off master password reprompt for the entry.
+* `rbw add`, `rbw generate` and `rbw edit` work with current Vaultwarden
+  versions, which answered with error 422.
+* `rbw edit` keeps everything it doesn't know about, such as passkeys, and
+  works for entries that have their own encryption key, which it used to make
+  unreadable.
 * The lock timeout now also counts the time the machine was asleep.
 * A request that the agent can't parse is no longer written to its log.
 * Percent signs in text shown by pinentry, such as entry names, are escaped
