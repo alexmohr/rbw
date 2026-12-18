@@ -1898,6 +1898,122 @@ pub fn remove(
     Ok(())
 }
 
+pub fn edit_field(
+    name: Needle,
+    username: Option<&str>,
+    folder: Option<&str>,
+    ignore_case: bool,
+    field: &str,
+) -> anyhow::Result<()> {
+    unlock()?;
+
+    let mut db = load_db()?;
+    let access_token = db.access_token.as_ref().unwrap();
+    let refresh_token = db.refresh_token.as_ref().unwrap();
+
+    let desc = format!(
+        "{}{}",
+        username.map_or_else(String::new, |s| format!("{s}@")),
+        name
+    );
+
+    let (entry, decrypted) =
+        find_entry(&db, name, username, folder, ignore_case)
+            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+
+    let index = find_field(&decrypted.fields, field)
+        .with_context(|| format!("not editing '{desc}'"))?;
+    let old_field = index.and_then(|index| decrypted.fields.get(index));
+    let old_value = old_field.and_then(|field| field.value.as_deref());
+
+    // no help text in the editor: unlike in notes, a line that starts with
+    // '#' belongs to the value
+    let edited = rbw::edit::edit(old_value.unwrap_or(""), "")?;
+    let value = field_value(&edited);
+    if value.is_empty() {
+        return Err(anyhow::anyhow!("no input, not editing '{desc}'"));
+    }
+    if old_value == Some(value) {
+        return Ok(());
+    }
+
+    let encrypt = |value: &str| {
+        crate::actions::encrypt(
+            value,
+            entry.key.as_deref(),
+            entry.org_id.as_deref(),
+        )
+    };
+    // the official clients remember hidden fields in the same format
+    let history = old_field
+        .filter(|field| field.ty == Some(rbw::api::FieldType::Hidden))
+        .and(old_value)
+        .filter(|old_value| !old_value.is_empty())
+        .map(|old_value| encrypt(&format!("{field}: {old_value}")))
+        .transpose()?;
+    let edit = rbw::api::FieldEdit {
+        key: entry.key.clone(),
+        old_fields: entry
+            .fields
+            .iter()
+            .map(|field| (field.name.clone(), field.value.clone()))
+            .collect(),
+        index,
+        name: encrypt(field)?,
+        value: encrypt(value)?,
+        history,
+    };
+
+    if let (Some(access_token), ()) = rbw::actions::edit_field(
+        access_token,
+        refresh_token,
+        &entry.id,
+        &edit,
+    )
+    .with_context(|| format!("failed to change '{desc}'"))?
+    {
+        db.access_token = Some(access_token);
+        save_db(&db)?;
+    }
+
+    crate::actions::sync()?;
+    Ok(())
+}
+
+/// The position of the custom field with this name, if there is one.
+fn find_field(
+    fields: &[DecryptedField],
+    name: &str,
+) -> anyhow::Result<Option<usize>> {
+    let mut matches = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.name.as_deref() == Some(name));
+    let Some((index, field)) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(anyhow::anyhow!("it has several fields named '{name}'"));
+    }
+    if !matches!(
+        field.ty,
+        Some(rbw::api::FieldType::Text | rbw::api::FieldType::Hidden)
+    ) {
+        return Err(anyhow::anyhow!(
+            "the field '{name}' is neither text nor hidden"
+        ));
+    }
+    Ok(Some(index))
+}
+
+/// Editors and `echo` end the last line, which is not part of the value.
+fn field_value(contents: &str) -> &str {
+    contents
+        .strip_suffix("\r\n")
+        .or_else(|| contents.strip_suffix('\n'))
+        .unwrap_or(contents)
+}
+
 pub fn reprompt(
     name: Needle,
     username: Option<&str>,
@@ -2864,6 +2980,37 @@ fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_find_field() {
+        use rbw::api::FieldType;
+
+        let field = |name: &str, ty| DecryptedField {
+            name: Some(name.to_string()),
+            value: Some("value".to_string()),
+            ty: Some(ty),
+        };
+        let fields = [
+            field("text", FieldType::Text),
+            field("hidden", FieldType::Hidden),
+            field("twice", FieldType::Hidden),
+            field("twice", FieldType::Hidden),
+            field("check", FieldType::Boolean),
+        ];
+        assert_eq!(find_field(&fields, "text").unwrap(), Some(0));
+        assert_eq!(find_field(&fields, "hidden").unwrap(), Some(1));
+        assert_eq!(find_field(&fields, "hid").unwrap(), None);
+        assert!(find_field(&fields, "twice").is_err());
+        assert!(find_field(&fields, "check").is_err());
+    }
+
+    #[test]
+    fn test_field_value() {
+        assert_eq!(field_value("# a b \n"), "# a b ");
+        assert_eq!(field_value("a\r\n"), "a");
+        assert_eq!(field_value("a\nb\n\n"), "a\nb\n");
+        assert_eq!(field_value("\n"), "");
+    }
 
     #[test]
     fn test_find_entry() {
