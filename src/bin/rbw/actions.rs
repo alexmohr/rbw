@@ -48,6 +48,10 @@ pub fn sync() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::Sync)
 }
 
+pub fn authorize_search() -> anyhow::Result<()> {
+    simple_action(rbw::protocol::Action::AuthorizeSearch)
+}
+
 pub fn lock() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::Lock)
 }

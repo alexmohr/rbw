@@ -1,11 +1,76 @@
 use anyhow::Context as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
+// a pid alone is reused too quickly to remember an approval by: something
+// could take the pid of an `rbw` that just exited. the second number tells
+// two processes with the same pid apart
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Peer {
+    pub pid: u32,
+    generation: u64,
+}
+
+impl Peer {
+    pub fn of(sock: &tokio::net::UnixStream) -> Option<Self> {
+        let pid = u32::try_from(sock.peer_cred().ok()?.pid()?).ok()?;
+        Self::new(sock, pid)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn new(sock: &tokio::net::UnixStream, pid: u32) -> Option<Self> {
+        use std::os::fd::AsRawFd as _;
+
+        // audit_token_t: the kernel's own description of the peer, taken
+        // when it connected. val[5] is the pid, val[7] the pid's version
+        let mut token = [0_u32; 8];
+        let mut len = libc::socklen_t::try_from(size_of_val(&token)).ok()?;
+        // safety: token is valid for len bytes
+        let ret = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERTOKEN,
+                token.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        if ret != 0 || usize::try_from(len).ok()? != size_of_val(&token) {
+            return None;
+        }
+        (token[5] == pid).then(|| Self {
+            pid,
+            generation: u64::from(token[7]),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn new(_sock: &tokio::net::UnixStream, pid: u32) -> Option<Self> {
+        // field 22, the start time, counted from the end because the
+        // command name in field 2 can contain anything
+        let stat =
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_name = stat.rsplit_once(')')?.1;
+        let generation =
+            after_name.split_whitespace().nth(19)?.parse().ok()?;
+        Some(Self { pid, generation })
+    }
+
+    #[cfg(test)]
+    pub fn for_test(pid: u32, generation: u64) -> Self {
+        Self { pid, generation }
+    }
+}
+
 pub struct Sock(tokio::net::UnixStream);
 
 impl Sock {
     pub fn new(s: tokio::net::UnixStream) -> Self {
         Self(s)
+    }
+
+    // the process on the other end, to tell the user who is asking
+    pub fn peer(&self) -> Option<Peer> {
+        Peer::of(&self.0)
     }
 
     pub async fn send(

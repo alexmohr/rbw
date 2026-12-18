@@ -4,6 +4,7 @@ mod actions;
 mod agent;
 mod daemon;
 mod debugger;
+mod gate;
 mod notifications;
 mod sock;
 mod ssh_agent;
@@ -39,8 +40,7 @@ async fn tokio_main(
             sync_timeout,
             sync_timeout_duration,
             notifications_handler,
-            master_password_reprompt: std::collections::HashSet::new(),
-            master_password_reprompt_initialized: false,
+            gate: crate::gate::Gate::default(),
             last_environment: rbw::protocol::Environment::default(),
             #[cfg(feature = "clipboard")]
             clipboard: arboard::Clipboard::new()

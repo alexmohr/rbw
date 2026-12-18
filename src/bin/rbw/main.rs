@@ -101,6 +101,12 @@ enum Opt {
         fields: Vec<String>,
         #[arg(long, help = "Folder name to search in")]
         folder: Option<String>,
+        #[arg(
+            long,
+            help = "Also search notes and custom fields. The agent asks \
+                for permission once"
+        )]
+        notes: bool,
         #[structopt(long, help = "Display output as JSON")]
         raw: bool,
     },
@@ -364,8 +370,9 @@ fn main() {
             term,
             fields,
             folder,
+            notes,
             raw,
-        } => commands::search(&term, &fields, folder.as_deref(), raw),
+        } => commands::search(&term, &fields, folder.as_deref(), notes, raw),
         Opt::Code {
             find_args,
             #[cfg(feature = "clipboard")]

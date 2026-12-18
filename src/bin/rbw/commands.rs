@@ -199,8 +199,10 @@ struct DecryptedSearchCipher {
     name: String,
     user: Option<String>,
     uris: Vec<(String, Option<rbw::api::UriMatchType>)>,
-    fields: Vec<String>,
-    notes: Option<String>,
+    // notes and custom field values, only filled in for a search that the
+    // user allowed to read them
+    #[serde(skip)]
+    notes: Vec<String>,
 }
 
 impl DecryptedSearchCipher {
@@ -303,14 +305,11 @@ impl DecryptedSearchCipher {
         }
 
         let mut fields = vec![self.name.clone()];
-        if let Some(notes) = &self.notes {
-            fields.push(notes.clone());
-        }
+        fields.extend(self.notes.iter().cloned());
         if let Some(user) = &self.user {
             fields.push(user.clone());
         }
         fields.extend(self.uris.iter().map(|(uri, _)| uri).cloned());
-        fields.extend(self.fields.iter().cloned());
 
         for field in fields {
             if field.to_lowercase().contains(&term.to_lowercase()) {
@@ -1485,6 +1484,7 @@ pub fn search(
     term: &str,
     fields: &[String],
     folder: Option<&str>,
+    notes: bool,
     raw: bool,
 ) -> anyhow::Result<()> {
     let fields: Vec<ListField> = if raw {
@@ -1497,13 +1497,16 @@ pub fn search(
     };
 
     unlock()?;
+    if notes {
+        crate::actions::authorize_search()?;
+    }
 
     let db = load_db()?;
 
     let mut entries: Vec<DecryptedListCipher> = db
         .entries
         .iter()
-        .map(decrypt_search_cipher)
+        .map(|entry| decrypt_search_cipher(entry, notes))
         .filter(|entry| {
             entry
                 .as_ref()
@@ -2030,7 +2033,7 @@ fn find_entry(
         .entries
         .iter()
         .map(|entry| {
-            decrypt_search_cipher(entry)
+            decrypt_search_cipher(entry, false)
                 .map(|decrypted| (entry.clone(), decrypted))
         })
         .collect::<anyhow::Result<_>>()?;
@@ -2200,9 +2203,46 @@ fn decrypt_list_cipher(
     })
 }
 
+fn decrypt_search_notes(entry: &rbw::db::Entry) -> Vec<String> {
+    // the agent asks for the master password for each of these entries,
+    // which a search across all of them should not do
+    if entry.master_password_reprompt() {
+        return vec![];
+    }
+    entry
+        .notes
+        .iter()
+        .chain(
+            entry
+                .fields
+                .iter()
+                .filter(|field| field.ty != Some(rbw::api::FieldType::Hidden))
+                .filter_map(|field| field.value.as_ref()),
+        )
+        .filter_map(|value| {
+            crate::actions::decrypt(
+                value,
+                entry.key.as_deref(),
+                entry.org_id.as_deref(),
+            )
+            .map_err(|e| log::warn!("failed to decrypt notes: {e}"))
+            .ok()
+        })
+        .collect()
+}
+
+// notes and custom fields are only decrypted for a search that asked for
+// them: finding an entry by name must not need the agent to release
+// something from every entry
 fn decrypt_search_cipher(
     entry: &rbw::db::Entry,
+    with_notes: bool,
 ) -> anyhow::Result<DecryptedSearchCipher> {
+    let notes = if with_notes {
+        decrypt_search_notes(entry)
+    } else {
+        vec![]
+    };
     let id = entry.id.clone();
     let name = crate::actions::decrypt(
         &entry.name,
@@ -2225,17 +2265,6 @@ fn decrypt_search_cipher(
         .as_ref()
         .map(|folder| crate::actions::decrypt(folder, None, None))
         .transpose()?;
-    let notes = entry
-        .notes
-        .as_ref()
-        .map(|notes| {
-            crate::actions::decrypt(
-                notes,
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            )
-        })
-        .transpose();
     let uris = if let rbw::db::EntryData::Login { uris, .. } = &entry.data {
         uris.iter()
             .filter_map(|s| {
@@ -2250,31 +2279,6 @@ fn decrypt_search_cipher(
             .collect()
     } else {
         vec![]
-    };
-    let fields = entry
-        .fields
-        .iter()
-        .filter_map(|field| {
-            if field.ty == Some(rbw::api::FieldType::Hidden) {
-                None
-            } else {
-                field.value.as_ref()
-            }
-        })
-        .map(|value| {
-            crate::actions::decrypt(
-                value,
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            )
-        })
-        .collect::<anyhow::Result<_>>()?;
-    let notes = match notes {
-        Ok(notes) => notes,
-        Err(e) => {
-            log::warn!("failed to decrypt notes: {e}");
-            None
-        }
     };
     let entry_type = (match &entry.data {
         rbw::db::EntryData::Login { .. } => "Login",
@@ -2292,7 +2296,6 @@ fn decrypt_search_cipher(
         name,
         user,
         uris,
-        fields,
         notes,
     })
 }
@@ -4170,8 +4173,7 @@ mod test {
                         ((*uri).to_string(), *match_type)
                     })
                     .collect(),
-                fields: vec![],
-                notes: None,
+                notes: vec![],
             },
         )
     }

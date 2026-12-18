@@ -186,6 +186,9 @@ pub enum Action {
     ClipboardStore {
         text: String,
     },
+    // asks the user once to let this process read the notes and custom
+    // fields of every entry, for `rbw search --notes`
+    AuthorizeSearch,
     Quit,
     Version,
 }

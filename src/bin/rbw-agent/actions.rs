@@ -1,5 +1,7 @@
 use anyhow::Context as _;
-use sha2::Digest as _;
+
+// one authentication dialog at a time
+static PROMPT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn register(
     sock: &mut crate::sock::Sock,
@@ -338,6 +340,9 @@ async fn login_success(
     db.protected_key = Some(protected_key.clone());
     save_db(&db).await?;
 
+    // the master password was just given: the sync that follows may start
+    // the agent's record of the vault
+    state.lock().await.gate.logged_in();
     sync(None, state.clone()).await?;
     let db = load_db().await?;
 
@@ -361,7 +366,10 @@ async fn login_success(
 
     match res {
         Ok((keys, org_keys)) => {
+            let index_file = gate_index_file().await?;
             let mut state = state.lock().await;
+            let state = &mut *state;
+            state.gate.ensure(&keys, &index_file)?;
             state.priv_key = Some(keys);
             state.org_keys = Some(org_keys);
         }
@@ -374,6 +382,7 @@ async fn login_success(
 async fn unlock_state(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
+    peer: Option<crate::sock::Peer>,
 ) -> anyhow::Result<()> {
     if state.lock().await.needs_unlock() {
         let db = load_db().await?;
@@ -416,9 +425,12 @@ async fn unlock_state(
             let password = rbw::pinentry::getpin(
                 &config_pinentry().await?,
                 "Master Password",
+                // a hint for the user about where the prompt comes from.
+                // it proves nothing: anything can show a window like this
                 &format!(
-                    "Unlock the local database for '{}'",
-                    rbw::dirs::profile()
+                    "Unlock the local database for '{}', asked for by {}",
+                    rbw::dirs::profile(),
+                    requester(peer)
                 ),
                 err.as_deref(),
                 environment,
@@ -438,7 +450,13 @@ async fn unlock_state(
                 &db.protected_org_keys,
             ) {
                 Ok((keys, org_keys)) => {
-                    unlock_success(state, keys, org_keys).await?;
+                    unlock_success(state.clone(), keys, org_keys).await?;
+                    // the master password was just typed for this
+                    // process: don't ask for it again for the one entry
+                    // it goes on to read
+                    if let Some(peer) = peer {
+                        state.lock().await.gate.unlocked_by(peer);
+                    }
                     break;
                 }
                 Err(rbw::error::Error::IncorrectPassword { message }) => {
@@ -463,7 +481,7 @@ pub async fn unlock(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<()> {
-    unlock_state(state, environment).await?;
+    unlock_state(state, environment, sock.peer()).await?;
 
     respond_ack(sock).await?;
 
@@ -475,7 +493,12 @@ async fn unlock_success(
     keys: rbw::locked::Keys,
     org_keys: std::collections::HashMap<String, rbw::locked::Keys>,
 ) -> anyhow::Result<()> {
+    let index_file = gate_index_file().await?;
     let mut state = state.lock().await;
+    let state = &mut *state;
+    // without its record of the vault the agent can't tell a name from a
+    // password: better to say so now than on every request
+    state.gate.ensure(&keys, &index_file)?;
     state.priv_key = Some(keys);
     state.org_keys = Some(org_keys);
     Ok(())
@@ -527,7 +550,7 @@ pub async fn sync(
     ) = rbw::actions::sync(&access_token, &refresh_token)
         .await
         .context("failed to sync database from server")?;
-    state.lock().await.set_master_password_reprompt(&entries);
+    state.lock().await.gate.saw(&entries);
     if let Some(access_token) = access_token {
         db.access_token = Some(access_token);
     }
@@ -548,120 +571,53 @@ pub async fn sync(
     Ok(())
 }
 
+// what has to be asked before a secret is released
+struct Prompt {
+    entry: Option<String>,
+    reason: String,
+}
+
 async fn decrypt_cipher(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
+    peer: Option<crate::sock::Peer>,
     cipherstring: &str,
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<String> {
-    let mut state = state.lock().await;
-    if !state.master_password_reprompt_initialized() {
-        let db = load_db().await?;
-        state.set_master_password_reprompt(&db.entries);
+    let cipherstring = rbw::cipherstring::CipherString::new(cipherstring)
+        .context("failed to parse encrypted secret")?;
+    let index_file = gate_index_file().await?;
+    let policy = rbw::policy::Policy::load()?;
+
+    if needed_prompt(&state, &index_file, &policy, peer, &cipherstring)
+        .await?
+        .is_some()
+    {
+        let _prompt = PROMPT.lock().await;
+        // look again: the dialog we waited behind may have covered this
+        // entry, and the agent may have been locked in the meantime
+        if let Some(prompt) =
+            needed_prompt(&state, &index_file, &policy, peer, &cipherstring)
+                .await?
+        {
+            let res = authenticate(environment, &prompt).await;
+            if let (Some(entry), Some(peer)) = (&prompt.entry, peer) {
+                state.lock().await.gate.remember(entry, peer, res.is_ok());
+            }
+            res?;
+        }
     }
+
+    // not held while asking: the lock timer needs the state too, and the
+    // agent may have been locked by the time the user answers
+    let state = state.lock().await;
     let Some(keys) = state.key(org_id) else {
         return Err(anyhow::anyhow!(
             "failed to find decryption keys in in-memory state"
         ));
     };
-    let entry_key = if let Some(entry_key) = entry_key {
-        let key_cipherstring =
-            rbw::cipherstring::CipherString::new(entry_key)
-                .context("failed to parse individual item encryption key")?;
-        Some(rbw::locked::Keys::new(
-            key_cipherstring.decrypt_locked_symmetric(keys).context(
-                "failed to decrypt individual item encryption key",
-            )?,
-        ))
-    } else {
-        None
-    };
-
-    let mut sha256 = sha2::Sha256::new();
-    sha256.update(cipherstring);
-    let master_password_reprompt: [u8; 32] = sha256.finalize().into();
-    if state
-        .master_password_reprompt
-        .contains(&master_password_reprompt)
-    {
-        let db = load_db().await?;
-
-        let Some(kdf) = db.kdf else {
-            return Err(anyhow::anyhow!("failed to find kdf type in db"));
-        };
-
-        let Some(iterations) = db.iterations else {
-            return Err(anyhow::anyhow!(
-                "failed to find number of iterations in db"
-            ));
-        };
-
-        let memory = db.memory;
-        let parallelism = db.parallelism;
-
-        let Some(protected_key) = db.protected_key else {
-            return Err(anyhow::anyhow!(
-                "failed to find protected key in db"
-            ));
-        };
-        let Some(protected_private_key) = db.protected_private_key else {
-            return Err(anyhow::anyhow!(
-                "failed to find protected private key in db"
-            ));
-        };
-
-        let email = config_email().await?;
-
-        let mut err_msg = None;
-        for i in 1_u8..=3 {
-            let err = if i > 1 {
-                // this unwrap is safe because we only ever continue the loop
-                // if we have set err_msg
-                Some(format!("{} (attempt {}/3)", err_msg.unwrap(), i))
-            } else {
-                None
-            };
-            let password = rbw::pinentry::getpin(
-                &config_pinentry().await?,
-                "Master Password",
-                "Accessing this entry requires the master password",
-                err.as_deref(),
-                environment,
-                true,
-            )
-            .await
-            .context("failed to read password from pinentry")?;
-            match rbw::actions::unlock(
-                &email,
-                &password,
-                kdf,
-                iterations,
-                memory,
-                parallelism,
-                &protected_key,
-                &protected_private_key,
-                &db.protected_org_keys,
-            ) {
-                Ok(_) => {
-                    break;
-                }
-                Err(rbw::error::Error::IncorrectPassword { message }) => {
-                    if i == 3 {
-                        return Err(rbw::error::Error::IncorrectPassword {
-                            message,
-                        })
-                        .context("failed to unlock database");
-                    }
-                    err_msg = Some(message);
-                }
-                Err(e) => return Err(e).context("failed to unlock database"),
-            }
-        }
-    }
-
-    let cipherstring = rbw::cipherstring::CipherString::new(cipherstring)
-        .context("failed to parse encrypted secret")?;
+    let entry_key = decrypt_entry_key(keys, entry_key)?;
     let plaintext = String::from_utf8(
         cipherstring
             .decrypt_symmetric(keys, entry_key.as_ref())
@@ -672,6 +628,280 @@ async fn decrypt_cipher(
     Ok(plaintext)
 }
 
+pub async fn authorize_search(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+) -> anyhow::Result<()> {
+    // without knowing who asked there is nothing to tie the answer to
+    let Some(peer) = sock.peer() else {
+        return Err(anyhow::anyhow!(
+            "failed to identify the process that asked to search"
+        ));
+    };
+    if state.lock().await.needs_unlock() {
+        return Err(anyhow::anyhow!("agent is locked"));
+    }
+    let prompt = Prompt {
+        entry: None,
+        reason: format!(
+            "let {} read the notes and custom fields of all entries",
+            requester(Some(peer))
+        ),
+    };
+    {
+        let _prompt = PROMPT.lock().await;
+        authenticate(environment, &prompt).await?;
+    }
+    state.lock().await.gate.allow_search(peer);
+
+    respond_ack(sock).await?;
+
+    Ok(())
+}
+
+fn decrypt_entry_key(
+    keys: &rbw::locked::Keys,
+    entry_key: Option<&str>,
+) -> anyhow::Result<Option<rbw::locked::Keys>> {
+    let Some(entry_key) = entry_key else {
+        return Ok(None);
+    };
+    let key_cipherstring = rbw::cipherstring::CipherString::new(entry_key)
+        .context("failed to parse individual item encryption key")?;
+    Ok(Some(rbw::locked::Keys::new(
+        key_cipherstring
+            .decrypt_locked_symmetric(keys)
+            .context("failed to decrypt individual item encryption key")?,
+    )))
+}
+
+// None when the value can be released as things stand: it is not a secret,
+// its entry is on the root-owned allowlist, or the user just approved the
+// same entry for the same process
+async fn needed_prompt(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    index_file: &std::path::Path,
+    policy: &rbw::policy::Policy,
+    peer: Option<crate::sock::Peer>,
+    cipherstring: &rbw::cipherstring::CipherString,
+) -> anyhow::Result<Option<Prompt>> {
+    let mut state = state.lock().await;
+    let state = &mut *state;
+    let Some(user_keys) = state.priv_key.as_ref() else {
+        return Err(anyhow::anyhow!("agent is locked"));
+    };
+    let index = state.gate.ensure(user_keys, index_file)?;
+    let (entry, reprompt, notes) = match index.classify(cipherstring) {
+        crate::gate::Verdict::Silent => return Ok(None),
+        crate::gate::Verdict::Secret {
+            entry,
+            reprompt,
+            notes,
+        } => (entry, reprompt, notes),
+    };
+    let name = entry
+        .as_deref()
+        .and_then(|entry| index.name(entry))
+        .cloned();
+
+    if let Some(entry) = &entry {
+        // an entry with master password reprompt asks for exactly that,
+        // whatever the allowlist says
+        if policy.allows(entry) && !reprompt {
+            return Ok(None);
+        }
+        // the user just let this process search the notes of every entry
+        if notes
+            && !reprompt
+            && peer.is_some_and(|peer| state.gate.may_search(peer))
+        {
+            return Ok(None);
+        }
+        match peer.and_then(|peer| state.gate.answer(entry, peer)) {
+            Some(true) => return Ok(None),
+            Some(false) => {
+                return Err(anyhow::anyhow!(
+                    "not authorized to release secrets of this entry"
+                ))
+            }
+            None => {}
+        }
+        if let Some(peer) = peer {
+            if state.gate.take_unlock(peer) {
+                state.gate.remember(entry, peer, true);
+                return Ok(None);
+            }
+        }
+    }
+
+    let what = match (&entry, name) {
+        (Some(_), Some(name)) => {
+            let plaintext = state
+                .key(name.org_id.as_deref())
+                .and_then(|keys| {
+                    let entry_key =
+                        decrypt_entry_key(keys, name.key.as_deref()).ok()?;
+                    rbw::cipherstring::CipherString::new(&name.name)
+                        .ok()?
+                        .decrypt_symmetric(keys, entry_key.as_ref())
+                        .ok()
+                })
+                .and_then(|name| String::from_utf8(name).ok());
+            plaintext.map_or_else(
+                || "an entry whose name can't be read".to_string(),
+                |name| format!("\"{}\"", printable(&name, 60)),
+            )
+        }
+        (Some(_), None) => "an entry whose name is not known".to_string(),
+        (None, _) => "something that is not in the synced vault".to_string(),
+    };
+    let reason = format!("release a secret of {what} to {}", requester(peer));
+    Ok(Some(Prompt { entry, reason }))
+}
+
+// names come from the vault, which other people may be able to write to
+fn printable(s: &str, max: usize) -> String {
+    let mut out: String =
+        s.chars().filter(|c| !c.is_control()).take(max).collect();
+    if s.chars().count() > max {
+        out.push_str("...");
+    }
+    out
+}
+
+fn requester(peer: Option<crate::sock::Peer>) -> String {
+    let Some(crate::sock::Peer { pid, .. }) = peer else {
+        return "the ssh agent".to_string();
+    };
+    exe_of(pid)
+        .as_deref()
+        .and_then(std::path::Path::file_name)
+        .map_or_else(
+            || format!("pid {pid}"),
+            |exe| {
+                format!(
+                    "{} (pid {pid})",
+                    printable(&exe.to_string_lossy(), 40)
+                )
+            },
+        )
+}
+
+#[cfg(target_os = "macos")]
+fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    // PROC_PIDPATHINFO_MAXSIZE
+    let mut buf = vec![0_u8; 4096];
+    let size = u32::try_from(buf.len()).ok()?;
+    // safety: proc_pidpath writes at most size bytes to buf
+    let len = unsafe {
+        libc::proc_pidpath(
+            i32::try_from(pid).ok()?,
+            buf.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    let len = usize::try_from(len).ok().filter(|len| *len > 0)?;
+    buf.truncate(len);
+    Some(std::ffi::OsString::from_vec(buf).into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+// the master password is the one answer that something else running as
+// the user can't give
+async fn authenticate(
+    environment: &rbw::protocol::Environment,
+    prompt: &Prompt,
+) -> anyhow::Result<()> {
+    master_password_reprompt(
+        environment,
+        &format!("Type the master password to {}", prompt.reason),
+    )
+    .await
+}
+
+async fn master_password_reprompt(
+    environment: &rbw::protocol::Environment,
+    desc: &str,
+) -> anyhow::Result<()> {
+    let db = load_db().await?;
+
+    let Some(kdf) = db.kdf else {
+        return Err(anyhow::anyhow!("failed to find kdf type in db"));
+    };
+    let Some(iterations) = db.iterations else {
+        return Err(anyhow::anyhow!(
+            "failed to find number of iterations in db"
+        ));
+    };
+    let memory = db.memory;
+    let parallelism = db.parallelism;
+    let Some(protected_key) = db.protected_key else {
+        return Err(anyhow::anyhow!("failed to find protected key in db"));
+    };
+    let Some(protected_private_key) = db.protected_private_key else {
+        return Err(anyhow::anyhow!(
+            "failed to find protected private key in db"
+        ));
+    };
+
+    let email = config_email().await?;
+
+    let mut err_msg = None;
+    for i in 1_u8..=3 {
+        let err = if i > 1 {
+            // this unwrap is safe because we only ever continue the loop
+            // if we have set err_msg
+            Some(format!("{} (attempt {}/3)", err_msg.unwrap(), i))
+        } else {
+            None
+        };
+        let password = rbw::pinentry::getpin(
+            &config_pinentry().await?,
+            "Master Password",
+            desc,
+            err.as_deref(),
+            environment,
+            true,
+        )
+        .await
+        .context("failed to read password from pinentry")?;
+        match rbw::actions::unlock(
+            &email,
+            &password,
+            kdf,
+            iterations,
+            memory,
+            parallelism,
+            &protected_key,
+            &protected_private_key,
+            &db.protected_org_keys,
+        ) {
+            Ok(_) => {
+                break;
+            }
+            Err(rbw::error::Error::IncorrectPassword { message }) => {
+                if i == 3 {
+                    return Err(rbw::error::Error::IncorrectPassword {
+                        message,
+                    })
+                    .context("failed to unlock database");
+                }
+                err_msg = Some(message);
+            }
+            Err(e) => return Err(e).context("failed to unlock database"),
+        }
+    }
+
+    Ok(())
+}
+
 pub async fn decrypt(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
@@ -680,9 +910,15 @@ pub async fn decrypt(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let plaintext =
-        decrypt_cipher(state, environment, cipherstring, entry_key, org_id)
-            .await?;
+    let plaintext = decrypt_cipher(
+        state,
+        environment,
+        sock.peer(),
+        cipherstring,
+        entry_key,
+        org_id,
+    )
+    .await?;
     respond_decrypt(sock, plaintext).await?;
 
     Ok(())
@@ -808,6 +1044,16 @@ async fn save_db(db: &rbw::db::Db) -> anyhow::Result<()> {
     }
 }
 
+async fn gate_index_file() -> anyhow::Result<std::path::PathBuf> {
+    let config = rbw::config::Config::load_async().await?;
+    let Some(email) = &config.email else {
+        return Err(anyhow::anyhow!(
+            "failed to find email address in config"
+        ));
+    };
+    Ok(rbw::dirs::gate_index_file(&config.server_name(), email))
+}
+
 async fn config_base_url() -> anyhow::Result<String> {
     let config = rbw::config::Config::load_async().await?;
     Ok(config.base_url())
@@ -852,13 +1098,14 @@ pub async fn subscribe_to_notifications(
 
 pub async fn get_ssh_public_keys(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    peer: Option<crate::sock::Peer>,
 ) -> anyhow::Result<Vec<String>> {
     let environment = {
         let state = state.lock().await;
         state.set_timeout();
         state.last_environment().clone()
     };
-    unlock_state(state.clone(), &environment).await?;
+    unlock_state(state.clone(), &environment, peer).await?;
 
     let db = load_db().await?;
     let mut pubkeys = Vec::new();
@@ -872,6 +1119,7 @@ pub async fn get_ssh_public_keys(
             let plaintext = decrypt_cipher(
                 state.clone(),
                 &environment,
+                peer,
                 encrypted,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
@@ -887,6 +1135,7 @@ pub async fn get_ssh_public_keys(
 
 pub async fn find_ssh_private_key(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    peer: Option<crate::sock::Peer>,
     request_public_key: ssh_agent_lib::ssh_key::PublicKey,
 ) -> anyhow::Result<ssh_agent_lib::ssh_key::PrivateKey> {
     let environment = {
@@ -894,7 +1143,7 @@ pub async fn find_ssh_private_key(
         state.set_timeout();
         state.last_environment().clone()
     };
-    unlock_state(state.clone(), &environment).await?;
+    unlock_state(state.clone(), &environment, peer).await?;
 
     let request_bytes = request_public_key.to_bytes();
 
@@ -913,6 +1162,7 @@ pub async fn find_ssh_private_key(
             let public_key_plaintext = decrypt_cipher(
                 state.clone(),
                 &environment,
+                peer,
                 public_key_enc,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
@@ -934,6 +1184,7 @@ pub async fn find_ssh_private_key(
                 let private_key_plaintext = decrypt_cipher(
                     state.clone(),
                     &environment,
+                    peer,
                     private_key_enc,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),

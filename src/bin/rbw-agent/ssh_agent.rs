@@ -27,15 +27,34 @@ impl SshAgent {
     }
 }
 
+impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
+    fn new_session(
+        &mut self,
+        socket: &tokio::net::UnixStream,
+    ) -> impl ssh_agent_lib::agent::Session {
+        SshSession {
+            state: self.state.clone(),
+            peer: crate::sock::Peer::of(socket),
+        }
+    }
+}
+
+// one per connection, so that the prompt can say who is asking and an
+// answer can be remembered for that process
+struct SshSession {
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    peer: Option<crate::sock::Peer>,
+}
+
 #[ssh_agent_lib::async_trait]
-impl ssh_agent_lib::agent::Session for SshAgent {
+impl ssh_agent_lib::agent::Session for SshSession {
     async fn request_identities(
         &mut self,
     ) -> Result<
         Vec<ssh_agent_lib::proto::Identity>,
         ssh_agent_lib::error::AgentError,
     > {
-        crate::actions::get_ssh_public_keys(self.state.clone())
+        crate::actions::get_ssh_public_keys(self.state.clone(), self.peer)
             .await
             .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))?
             .into_iter()
@@ -60,12 +79,13 @@ impl ssh_agent_lib::agent::Session for SshAgent {
         let pubkey =
             ssh_agent_lib::ssh_key::PublicKey::new(request.pubkey, "");
 
-        let private_key =
-            crate::actions::find_ssh_private_key(self.state.clone(), pubkey)
-                .await
-                .map_err(|e| {
-                    ssh_agent_lib::error::AgentError::Other(e.into())
-                })?;
+        let private_key = crate::actions::find_ssh_private_key(
+            self.state.clone(),
+            self.peer,
+            pubkey,
+        )
+        .await
+        .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))?;
 
         match private_key.key_data() {
             ssh_agent_lib::ssh_key::private::KeypairData::Ed25519(key) => key
