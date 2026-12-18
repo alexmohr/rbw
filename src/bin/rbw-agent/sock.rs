@@ -40,8 +40,10 @@ impl Sock {
         buf.read_line(&mut line)
             .await
             .context("failed to read message from socket")?;
+        // the message itself stays out of the error: it ends up in the log,
+        // and a request can carry a plaintext to encrypt or to copy
         Ok(serde_json::from_str(&line)
-            .map_err(|e| format!("failed to parse message '{line}': {e}")))
+            .map_err(|e| format!("failed to parse message: {e}")))
     }
 }
 
