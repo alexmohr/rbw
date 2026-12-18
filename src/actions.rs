@@ -266,6 +266,22 @@ fn remove_once(access_token: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns false if it was already on.
+pub fn enable_reprompt(
+    access_token: &str,
+    refresh_token: &str,
+    id: &str,
+) -> Result<(Option<String>, bool)> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        enable_reprompt_once(access_token, id)
+    })
+}
+
+fn enable_reprompt_once(access_token: &str, id: &str) -> Result<bool> {
+    let (client, _) = api_client()?;
+    client.enable_reprompt(access_token, id)
+}
+
 pub fn list_folders(
     access_token: &str,
     refresh_token: &str,

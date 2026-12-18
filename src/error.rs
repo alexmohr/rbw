@@ -59,6 +59,15 @@ pub enum Error {
         res: std::process::ExitStatus,
     },
 
+    #[error(
+        "the server changed more than master password reprompt ({fields}), \
+         check the entry in Bitwarden"
+    )]
+    EntryChanged { fields: String },
+
+    #[error("can't turn on master password reprompt: {reason}")]
+    EntryNotSupported { reason: String },
+
     #[error("failed to expand with hkdf")]
     HkdfExpand,
 

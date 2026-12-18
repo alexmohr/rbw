@@ -1490,6 +1490,61 @@ impl Client {
         }
     }
 
+    /// Returns false if it was already on.
+    ///
+    /// Works on the json as the server sent it and not on `db::Entry`, which
+    /// doesn't have everything: saving that would erase passkeys, for example.
+    pub fn enable_reprompt(
+        &self,
+        access_token: &str,
+        id: &str,
+    ) -> Result<bool> {
+        let before = self.cipher_json(access_token, id)?;
+        let Some(req) = reprompt_req(&before)? else {
+            return Ok(false);
+        };
+
+        let client = reqwest::blocking::Client::new();
+        let res = client
+            .put(self.api_url(&format!("/ciphers/{id}")))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .json(&req)
+            .send()
+            .map_err(|source| Error::Reqwest { source })?;
+        match res.status() {
+            reqwest::StatusCode::OK => {}
+            reqwest::StatusCode::UNAUTHORIZED => {
+                return Err(Error::RequestUnauthorized);
+            }
+            _ => {
+                return Err(Error::RequestFailed {
+                    status: res.status().as_u16(),
+                });
+            }
+        }
+
+        check_reprompt_saved(&before, &self.cipher_json(access_token, id)?)?;
+        Ok(true)
+    }
+
+    fn cipher_json(&self, access_token: &str, id: &str) -> Result<JsonMap> {
+        let client = reqwest::blocking::Client::new();
+        let res = client
+            .get(self.api_url(&format!("/ciphers/{id}")))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .send()
+            .map_err(|source| Error::Reqwest { source })?;
+        match res.status() {
+            reqwest::StatusCode::OK => res.json_with_path(),
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(Error::RequestUnauthorized)
+            }
+            _ => Err(Error::RequestFailed {
+                status: res.status().as_u16(),
+            }),
+        }
+    }
+
     pub fn folders(
         &self,
         access_token: &str,
@@ -1594,6 +1649,91 @@ impl Client {
     fn identity_url(&self, path: &str) -> String {
         format!("{}{}", self.identity_url, path)
     }
+}
+
+type JsonMap = serde_json::Map<String, serde_json::Value>;
+
+/// The request that turns on reprompt, or None if it is already on.
+fn reprompt_req(cipher: &JsonMap) -> Result<Option<JsonMap>> {
+    let unsupported = |reason: &str| Error::EntryNotSupported {
+        reason: reason.to_string(),
+    };
+
+    // without these, the entry is in a format that this code doesn't know
+    let (Some(reprompt), Some(revision_date), true) = (
+        cipher.get("reprompt").and_then(serde_json::Value::as_u64),
+        cipher.get("revisionDate").filter(|date| date.is_string()),
+        cipher.get("name").is_some_and(serde_json::Value::is_string),
+    ) else {
+        return Err(unsupported("the server sent it in an unknown format"));
+    };
+    if reprompt != 0 {
+        return Ok(None);
+    }
+    if cipher.get("organizationId").is_some_and(|id| !id.is_null()) {
+        return Err(unsupported(
+            "the entry belongs to an organization, and this would change it \
+             for all of its members",
+        ));
+    }
+
+    let mut req = cipher.clone();
+    req.insert("reprompt".to_string(), 1.into());
+    // lets the server refuse if the entry was changed in the meantime
+    req.insert("lastKnownRevisionDate".to_string(), revision_date.clone());
+    // requests have these in a different format than responses. The server
+    // keeps attachments that are not mentioned.
+    req.remove("attachments");
+    req.remove("data");
+    // a copy of the first of the uris, which some servers would add again
+    if let Some(login) = req
+        .get_mut("login")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if login.get("uris").is_some_and(serde_json::Value::is_array) {
+            login.remove("uri");
+        }
+    }
+    Ok(Some(req))
+}
+
+fn check_reprompt_saved(before: &JsonMap, after: &JsonMap) -> Result<()> {
+    let comparable = |cipher: &JsonMap| {
+        let mut cipher = cipher.clone();
+        for name in ["reprompt", "revisionDate", "data"] {
+            cipher.remove(name);
+        }
+        // the download links are different in every response
+        if let Some(attachments) = cipher
+            .get_mut("attachments")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for attachment in attachments {
+                if let Some(attachment) = attachment.as_object_mut() {
+                    attachment.remove("url");
+                }
+            }
+        }
+        cipher
+    };
+    let (old, new) = (comparable(before), comparable(after));
+    let fields: std::collections::BTreeSet<&str> = old
+        .keys()
+        .chain(new.keys())
+        .filter(|name| old.get(*name) != new.get(*name))
+        .map(String::as_str)
+        .collect();
+    if !fields.is_empty() {
+        return Err(Error::EntryChanged {
+            fields: fields.into_iter().collect::<Vec<_>>().join(", "),
+        });
+    }
+    if after.get("reprompt").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err(Error::EntryNotSupported {
+            reason: "the server did not save it".to_string(),
+        });
+    }
+    Ok(())
 }
 
 async fn find_free_port(bottom: u16, top: u16) -> Result<u16> {
@@ -1770,4 +1910,182 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
 
     log::warn!("unexpected error received during login: {error_res:?}");
     Error::RequestFailed { status: code }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::io::{BufRead as _, Read as _, Write as _};
+
+    const ID: &str = "8c5cdf2a-7b8f-4c53-b3f0-0f4d0b0f6f55";
+
+    fn cipher() -> Value {
+        json!({
+            "object": "cipherDetails",
+            "id": ID,
+            "type": 1,
+            "revisionDate": "2026-01-02T03:04:05.000000Z",
+            "reprompt": 0,
+            "organizationId": null,
+            "folderId": "folder",
+            "favorite": true,
+            "archivedDate": "2026-02-02T03:04:05.000000Z",
+            "key": "2.entry-key",
+            "name": "2.name",
+            "notes": "2.notes",
+            "fields": [{"type": 1, "name": "2.f", "value": "2.v"}],
+            "passwordHistory": null,
+            "attachments": [{"id": "a", "key": "2.a", "url": "link 0"}],
+            "login": {
+                "username": "2.user",
+                "password": "2.password",
+                "uri": "2.uri",
+                "uris": [{"uri": "2.uri", "match": null}],
+                "fido2Credentials": [{"keyValue": "2.passkey"}],
+                "fieldFromTheFuture": "2.future"
+            },
+            "sshKey": null
+        })
+    }
+
+    // Stores entries like vaultwarden: what a request leaves out is lost,
+    // except for attachments.
+    fn serve(
+        mut stored: Value,
+        damage: fn(&mut Value),
+    ) -> (Client, std::sync::mpsc::Receiver<Option<Value>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (count, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let mut reader =
+                    std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                let head = head.to_lowercase();
+                assert!(head.contains(&format!(" /ciphers/{ID} ")));
+
+                let body = if head.starts_with("put ") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .unwrap();
+                    let mut buf = vec![0; len.parse().unwrap()];
+                    reader.read_exact(&mut buf).unwrap();
+                    let req: Value = serde_json::from_slice(&buf).unwrap();
+                    for (name, value) in stored.as_object_mut().unwrap() {
+                        if name != "attachments" {
+                            *value =
+                                req.get(name).cloned().unwrap_or(Value::Null);
+                        }
+                    }
+                    stored["revisionDate"] = json!("new");
+                    if stored["login"]["uris"].is_array() {
+                        stored["login"]["uri"] =
+                            stored["login"]["uris"][0]["uri"].clone();
+                    }
+                    damage(&mut stored);
+                    Some(req)
+                } else {
+                    None
+                };
+                if stored["attachments"].is_array() {
+                    stored["attachments"][0]["url"] =
+                        json!(format!("link {count}"));
+                }
+                let authorized =
+                    head.contains("authorization: bearer good\r\n");
+                let status = if authorized {
+                    "200 OK"
+                } else {
+                    "401 Unauthorized"
+                };
+                let res = stored.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{res}",
+                    res.len()
+                )
+                .unwrap();
+                if tx.send(body).is_err() {
+                    return;
+                }
+            }
+        });
+        (Client::new(&url, &url, &url, None), rx)
+    }
+
+    #[test]
+    fn enable_reprompt_changes_nothing_else() {
+        let (client, requests) = serve(cipher(), |_| {});
+        assert!(client.enable_reprompt("good", ID).unwrap());
+
+        let requests: Vec<_> = requests.try_iter().collect();
+        let mut expected = cipher();
+        expected["reprompt"] = json!(1);
+        expected["lastKnownRevisionDate"] = cipher()["revisionDate"].clone();
+        expected.as_object_mut().unwrap().remove("attachments");
+        expected["login"].as_object_mut().unwrap().remove("uri");
+        assert_eq!(requests[1].as_ref(), Some(&expected));
+
+        // the second time, there is nothing to do
+        assert!(!client.enable_reprompt("good", ID).unwrap());
+    }
+
+    #[test]
+    fn enable_reprompt_notices_damage() {
+        let cases: [(fn(&mut Value), &str); 3] = [
+            (
+                |c| {
+                    c["login"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("fido2Credentials");
+                },
+                "(login)",
+            ),
+            (|c| c["key"] = Value::Null, "(key)"),
+            (|c| c["reprompt"] = json!(0), "did not save"),
+        ];
+        for (damage, message) in cases {
+            let (client, _requests) = serve(cipher(), damage);
+            let err = client.enable_reprompt("good", ID).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn enable_reprompt_sends_nothing_for_unsupported_entries() {
+        let cases = [
+            ("organizationId", json!("org")),
+            ("name", Value::Null),
+            ("reprompt", Value::Null),
+            ("revisionDate", Value::Null),
+        ];
+        for (name, value) in cases {
+            let mut cipher = cipher();
+            cipher[name] = value;
+            let (client, requests) = serve(cipher, |_| {});
+            assert!(matches!(
+                client.enable_reprompt("good", ID),
+                Err(Error::EntryNotSupported { .. })
+            ));
+            assert!(requests.try_iter().all(|body| body.is_none()));
+        }
+    }
+
+    #[test]
+    fn enable_reprompt_reports_an_expired_token() {
+        let (client, _requests) = serve(cipher(), |_| {});
+        assert!(matches!(
+            client.enable_reprompt("old", ID),
+            Err(Error::RequestUnauthorized)
+        ));
+    }
 }
