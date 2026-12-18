@@ -4,16 +4,16 @@
 
 ## Added
 
-* `rbw-agent` asks for the master password before releasing a secret.
-  Entries can be exempted in the root-owned
-  `/etc/rbw/policy.json`, which can also pin the server urls and the
-  pinentry program. See "Asking before releasing secrets" in the README.
-  `rbw purge` and `rbw login` are needed once after upgrading.
+* The server urls and the pinentry program can be pinned in the root-owned
+  `/etc/rbw/policy.json`. See "Pinning settings" in the README.
 
 ## Changed
 
-* `rbw search` only looks at notes and custom fields with `--notes`, which
-  makes the agent ask for permission once.
+* The agent keeps an authenticated record of which entries have master
+  password reprompt enabled. `rbw purge` and `rbw login` are needed once
+  after upgrading.
+* `rbw search` no longer looks at the notes and custom fields of entries with
+  master password reprompt.
 * The prompt for the master password says which program caused it.
 * `rbw remove` moves the entry to the trash instead of deleting it for good.
 * `rbw edit` refuses entries that have their own encryption key, which it

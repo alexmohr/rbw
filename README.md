@@ -97,64 +97,54 @@ configuration options:
   [pinentry](https://www.gnupg.org/related_software/pinentry/index.html)
   executable to use. Defaults to `pinentry`.
 
-### Asking before releasing secrets
+### Master password reprompt
 
-`rbw-agent` asks for the master password, through `pinentry`, before it
-releases a secret. Names, usernames,
-URIs, folders and ssh public keys are released without asking. Everything
-else in an entry (passwords, TOTP secrets, notes, custom fields, cards,
-identities, ssh private keys, password history) is a secret, and so is any
-encrypted value that the agent has not seen in a sync of its own.
+While the agent is unlocked, anything running as you can read your entries
+through it. For an entry that has "master password reprompt" enabled in
+Bitwarden, `rbw-agent` asks for the master password again, through
+`pinentry`, before it releases a secret. Names, usernames, URIs, folders and
+ssh public keys are still released without asking. Everything else in the
+entry (passwords, TOTP secrets, notes, custom fields, cards, identities, ssh
+private keys, password history) is a secret. The agent also asks for any
+encrypted value that it has not seen in a sync of its own.
 
 The prompt names the entry and the program that asked. An answer covers the
 other secrets of the same entry for the same process for ten seconds, so
 that `rbw get --full` asks once, and so does one `ssh` or `git` command
 that signs with a key from the vault. When a command first made you type
-the master password to unlock the agent, that also covers the one entry the
-command goes on to read.
+the master password to unlock the agent, that also covers the first such
+entry the command reads. `rbw search` does not look at the notes and custom
+fields of these entries.
 
-`rbw search` looks at names, usernames, URIs and folders. `rbw search
---notes` also looks at notes and at custom fields that are not hidden: the
-agent asks once, and then lets that one `rbw` process read those for thirty
-seconds. Entries with "master password reprompt" are left out of that.
-
-Put the entries that scripts need on the `allow` list below, or they will
-ask every time. Entries with "master password reprompt" enabled ask even
-when they are on that list.
-
-Exceptions and limits are set in `/etc/rbw/policy.json`. The file and its
-directory must be owned by root and not be writable by anyone else, or the
-agent refuses to work; without the file, every secret asks. All keys are
-optional:
-
-```json
-{
-  "allow": ["5ff8d7a0-0b1c-4a3d-9e1f-8d5a6c7b9e10"],
-  "base_url": "https://vault.example.com",
-  "pinentry": "/opt/homebrew/bin/pinentry-mac"
-}
-```
-
-* `allow`: The ids of the entries (as shown by `rbw get --raw` or
-  `rbw list --fields id,name`) whose secrets are released without asking.
-* `base_url`, `identity_url`, `ui_url`, `notifications_url`, `pinentry`:
-  When set, these replace the values from `rbw config`, which anything
-  running as you can change.
-
-To tell names from secrets, the agent keeps a record of what it has seen in
+To recognize these entries, the agent keeps a record of what it has seen in
 its syncs, authenticated with a key derived from your master key. It is
 created at `rbw login`. If it is missing or was changed, the agent refuses to
 unlock until you run `rbw purge` and `rbw login` again; this is also needed
 once after upgrading from a version without this feature.
 
-What this does not protect against: something running as you can still
-replace the `rbw-agent` binary, the `pinentry` program (unless pinned above
-to a path it can't write to) or the agent's socket, and can read the access
-token from the cache directory and use it to change or delete what is stored
-on the server. The record above keeps it from getting a known secret
-released as if it were a name, but not a secret that it relabels on the
-server before the agent has first seen it. The process name in the prompt is
-a hint, not a proof.
+What this does not protect against: something running as you can replace the
+`rbw-agent` binary, the `pinentry` program or the agent's socket, or show a
+prompt of its own. It can also read the access token from the cache directory
+and use it to change what is stored on the server, including turning off
+master password reprompt for an entry. The process name in the prompt is a
+hint, not a proof.
+
+### Pinning settings
+
+Anything running as you can change the values from `rbw config`. The ones
+below can be pinned in `/etc/rbw/policy.json`. The file and its directory
+must be owned by root and not be writable by anyone else, or `rbw` refuses to
+work. The file is optional, and so are all keys:
+
+```json
+{
+  "base_url": "https://vault.example.com",
+  "pinentry": "/opt/homebrew/bin/pinentry-mac"
+}
+```
+
+The keys are `base_url`, `identity_url`, `ui_url`, `notifications_url` and
+`pinentry`. When set, they replace the values from `rbw config`.
 
 ### Profiles
 
