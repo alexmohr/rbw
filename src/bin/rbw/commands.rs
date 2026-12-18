@@ -199,8 +199,7 @@ struct DecryptedSearchCipher {
     name: String,
     user: Option<String>,
     uris: Vec<(String, Option<rbw::api::UriMatchType>)>,
-    // notes and custom field values, only filled in for a search that the
-    // user allowed to read them
+    // notes and custom field values, only filled in for `rbw search`
     #[serde(skip)]
     notes: Vec<String>,
 }
@@ -1484,7 +1483,6 @@ pub fn search(
     term: &str,
     fields: &[String],
     folder: Option<&str>,
-    notes: bool,
     raw: bool,
 ) -> anyhow::Result<()> {
     let fields: Vec<ListField> = if raw {
@@ -1497,16 +1495,13 @@ pub fn search(
     };
 
     unlock()?;
-    if notes {
-        crate::actions::authorize_search()?;
-    }
 
     let db = load_db()?;
 
     let mut entries: Vec<DecryptedListCipher> = db
         .entries
         .iter()
-        .map(|entry| decrypt_search_cipher(entry, notes))
+        .map(|entry| decrypt_search_cipher(entry, true))
         .filter(|entry| {
             entry
                 .as_ref()
@@ -2257,9 +2252,8 @@ fn decrypt_search_notes(entry: &rbw::db::Entry) -> Vec<String> {
         .collect()
 }
 
-// notes and custom fields are only decrypted for a search that asked for
-// them: finding an entry by name must not need the agent to release
-// something from every entry
+// notes and custom fields are only decrypted for `rbw search`: finding an
+// entry by name must not need the agent to release something from every entry
 fn decrypt_search_cipher(
     entry: &rbw::db::Entry,
     with_notes: bool,

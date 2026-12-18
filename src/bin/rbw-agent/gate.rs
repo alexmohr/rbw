@@ -18,8 +18,6 @@ use anyhow::Context as _;
 use hmac::Mac as _;
 
 const GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(10);
-// long enough for one `rbw search` to go through a large vault
-const SEARCH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(
     serde::Serialize,
@@ -34,9 +32,8 @@ const SEARCH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 )]
 pub enum Class {
     Silent,
-    // notes and the values of custom fields that are not hidden: secrets,
-    // but one approval can cover them for a whole search
-    Notes,
+    // records written by earlier builds have a separate class for notes
+    #[serde(alias = "Notes")]
     Secret,
 }
 
@@ -61,12 +58,9 @@ pub struct Name {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Silent,
-    // entry is None for a value the agent has never seen in a sync
-    Secret {
-        entry: Option<String>,
-        reprompt: bool,
-        notes: bool,
-    },
+    // a secret of an entry with master password reprompt, or a value the
+    // agent has never seen in a sync, which has no entry
+    Ask { entry: Option<String> },
 }
 
 #[derive(
@@ -108,15 +102,15 @@ impl Index {
             });
     }
 
-    // names, usernames, uris, folders and public keys are released without
-    // asking; everything else in an entry is a secret
+    // names, usernames, uris, folders and public keys are needed to find an
+    // entry, so they never ask; everything else in an entry is a secret
     fn add_entry(&mut self, entry: &rbw::db::Entry) {
-        use Class::{Notes, Secret, Silent};
+        use Class::{Secret, Silent};
 
         let id = entry.id.as_str();
         self.add(id, Silent, Some(&entry.name));
         self.add(id, Silent, entry.folder.as_deref());
-        self.add(id, Notes, entry.notes.as_deref());
+        self.add(id, Secret, entry.notes.as_deref());
         match &entry.data {
             rbw::db::EntryData::Login {
                 username,
@@ -203,13 +197,8 @@ impl Index {
             }
         }
         for field in &entry.fields {
-            let hidden = field.ty == Some(rbw::api::FieldType::Hidden);
             self.add(id, Secret, field.name.as_deref());
-            self.add(
-                id,
-                if hidden { Secret } else { Notes },
-                field.value.as_deref(),
-            );
+            self.add(id, Secret, field.value.as_deref());
         }
         for history in &entry.history {
             self.add(id, Secret, Some(&history.password));
@@ -241,8 +230,11 @@ impl Index {
                 })
                 .or_insert(item);
         }
+        // an entry that is missing from a sync keeps its mark: the server
+        // could otherwise lift it by leaving the entry out
+        self.reprompt.retain(|id| !seen.names.contains_key(id));
+        self.reprompt.extend(seen.reprompt);
         self.names.extend(seen.names);
-        self.reprompt = seen.reprompt;
         *self != before
     }
 
@@ -252,19 +244,13 @@ impl Index {
     ) -> Verdict {
         match self.items.get(&rbw::base64::encode(cipherstring.digest())) {
             Some(Item {
-                class: Class::Silent,
-                ..
-            }) => Verdict::Silent,
-            Some(Item { entry, class }) => Verdict::Secret {
+                entry,
+                class: Class::Secret,
+            }) if self.reprompt.contains(entry) => Verdict::Ask {
                 entry: Some(entry.clone()),
-                reprompt: self.reprompt.contains(entry),
-                notes: *class == Class::Notes,
             },
-            None => Verdict::Secret {
-                entry: None,
-                reprompt: false,
-                notes: false,
-            },
+            Some(_) => Verdict::Silent,
+            None => Verdict::Ask { entry: None },
         }
     }
 
@@ -375,11 +361,8 @@ pub struct Gate {
         (String, crate::sock::Peer),
         (std::time::Instant, bool),
     >,
-    // processes that were just allowed to read the notes of every entry
-    searches:
-        std::collections::HashMap<crate::sock::Peer, std::time::Instant>,
     // processes whose request made the user type the master password to
-    // unlock: that answer also covers the first entry they read
+    // unlock: that answer also covers the first entry they ask for
     unlocks: std::collections::HashMap<crate::sock::Peer, std::time::Instant>,
 }
 
@@ -454,17 +437,6 @@ impl Gate {
         self.unlocks.remove(&peer).is_some()
     }
 
-    pub fn allow_search(&mut self, peer: crate::sock::Peer) {
-        self.searches.insert(peer, std::time::Instant::now());
-    }
-
-    pub fn may_search(&mut self, peer: crate::sock::Peer) -> bool {
-        let now = std::time::Instant::now();
-        self.searches
-            .retain(|_, at| now.duration_since(*at) < SEARCH_TTL);
-        self.searches.contains_key(&peer)
-    }
-
     pub fn remember(
         &mut self,
         entry: &str,
@@ -518,118 +490,103 @@ mod test {
         }
     }
 
+    fn marked(id: &str, name: &str, password: &str) -> rbw::db::Entry {
+        rbw::db::Entry {
+            master_password_reprompt: rbw::api::CipherRepromptType::Password,
+            ..login(id, name, password)
+        }
+    }
+
     fn classify(index: &Index, cipherstring: &str) -> Verdict {
         index.classify(
             &rbw::cipherstring::CipherString::new(cipherstring).unwrap(),
         )
     }
 
-    fn secret_of(entry: &str) -> Verdict {
-        Verdict::Secret {
+    fn asks_for(entry: &str) -> Verdict {
+        Verdict::Ask {
             entry: Some(entry.to_string()),
-            reprompt: false,
-            notes: false,
-        }
-    }
-
-    fn notes_of(entry: &str) -> Verdict {
-        Verdict::Secret {
-            entry: Some(entry.to_string()),
-            reprompt: false,
-            notes: true,
         }
     }
 
     #[test]
-    fn classifies_fields() {
+    fn asks_for_secrets_of_marked_entries() {
         let (name, password) = (encrypted("name"), encrypted("hunter2"));
-        let entry = login("a", &name, &password);
+        let mut entry = marked("a", &name, &password);
+        let (shown, hidden) = (encrypted("shown"), encrypted("hidden"));
+        entry.fields = [
+            (rbw::api::FieldType::Text, &shown),
+            (rbw::api::FieldType::Hidden, &hidden),
+        ]
+        .into_iter()
+        .map(|(ty, value)| rbw::db::Field {
+            ty: Some(ty),
+            name: None,
+            value: Some(value.clone()),
+            linked_id: None,
+        })
+        .collect();
+        let notes = entry.notes.clone().unwrap();
+
         let index = Index::from_entries(std::slice::from_ref(&entry));
         assert_eq!(classify(&index, &name), Verdict::Silent);
-        assert_eq!(classify(&index, &password), secret_of("a"));
-        assert_eq!(
-            classify(&index, entry.notes.as_deref().unwrap()),
-            notes_of("a")
-        );
+        for secret in [&password, &notes, &shown, &hidden] {
+            assert_eq!(classify(&index, secret), asks_for("a"));
+        }
+
+        entry.master_password_reprompt = rbw::api::CipherRepromptType::None;
+        let index = Index::from_entries(&[entry]);
+        for value in [&name, &password, &notes, &shown, &hidden] {
+            assert_eq!(classify(&index, value), Verdict::Silent);
+        }
         assert_eq!(
             classify(&index, &encrypted("never synced")),
-            Verdict::Secret {
-                entry: None,
-                reprompt: false,
-                notes: false
-            }
+            Verdict::Ask { entry: None }
         );
     }
 
     #[test]
     fn relabeled_secret_stays_a_secret_of_its_entry() {
         let (name, password) = (encrypted("name"), encrypted("hunter2"));
-        let mut index = Index::from_entries(&[login("a", &name, &password)]);
+        let mut index = Index::from_entries(&[marked("a", &name, &password)]);
 
         // the password of a shows up as the name of b, and as the password
-        // of c, which could be on the allowlist
+        // of c, which are not marked
         let other = encrypted("other");
         let seen = Index::from_entries(&[
             login("b", &password, &other),
             login("c", &encrypted("c"), &password),
         ]);
         assert!(index.merge(seen));
-        assert_eq!(classify(&index, &password), secret_of("a"));
+        assert_eq!(classify(&index, &password), asks_for("a"));
 
         // also when the first sync of a run is the hostile one
         let hostile =
-            Index::from_entries(&[login("b", &password, &password)]);
-        assert_eq!(classify(&hostile, &password), secret_of("b"));
+            Index::from_entries(&[marked("b", &password, &password)]);
+        assert_eq!(classify(&hostile, &password), asks_for("b"));
     }
 
     #[test]
-    fn hidden_fields_and_relabeled_passwords_are_not_notes() {
+    fn mark_follows_the_entry_but_outlives_its_absence() {
         let (name, password) = (encrypted("name"), encrypted("hunter2"));
-        let (shown, hidden) = (encrypted("shown"), encrypted("hidden"));
-        let mut entry = login("a", &name, &password);
-        entry.fields = vec![
-            rbw::db::Field {
-                ty: Some(rbw::api::FieldType::Text),
-                name: None,
-                value: Some(shown.clone()),
-                linked_id: None,
-            },
-            rbw::db::Field {
-                ty: Some(rbw::api::FieldType::Hidden),
-                name: None,
-                value: Some(hidden.clone()),
-                linked_id: None,
-            },
-        ];
-        let mut index = Index::from_entries(&[entry]);
-        assert_eq!(classify(&index, &shown), notes_of("a"));
-        assert_eq!(classify(&index, &hidden), secret_of("a"));
+        let mut index = Index::from_entries(&[marked("a", &name, &password)]);
 
-        // a password that later shows up as the notes of another entry
-        let mut other = login("b", &encrypted("b"), &encrypted("x"));
-        other.notes = Some(password.clone());
-        index.merge(Index::from_entries(&[other]));
-        assert_eq!(classify(&index, &password), secret_of("a"));
+        index.merge(Index::from_entries(&[]));
+        assert_eq!(classify(&index, &password), asks_for("a"));
+
+        index.merge(Index::from_entries(&[login("a", &name, &password)]));
+        assert_eq!(classify(&index, &password), Verdict::Silent);
+
+        index.merge(Index::from_entries(&[marked("a", &name, &password)]));
+        assert_eq!(classify(&index, &password), asks_for("a"));
     }
 
     #[test]
-    fn reprompt_follows_the_latest_sync() {
-        let (name, password) = (encrypted("name"), encrypted("hunter2"));
-        let mut entry = login("a", &name, &password);
-        entry.master_password_reprompt =
-            rbw::api::CipherRepromptType::Password;
-        let mut index = Index::from_entries(std::slice::from_ref(&entry));
+    fn reads_the_notes_class_of_earlier_records() {
         assert_eq!(
-            classify(&index, &password),
-            Verdict::Secret {
-                entry: Some("a".to_string()),
-                reprompt: true,
-                notes: false
-            }
+            serde_json::from_str::<Class>("\"Notes\"").unwrap(),
+            Class::Secret
         );
-        entry.master_password_reprompt = rbw::api::CipherRepromptType::None;
-        index.merge(Index::from_entries(&[entry]));
-        assert_eq!(classify(&index, &password), secret_of("a"));
     }
 
     #[test]
@@ -637,7 +594,7 @@ mod test {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("index.json");
         let (name, password) = (encrypted("name"), encrypted("hunter2"));
-        let entries = [login("a", &name, &password)];
+        let entries = [marked("a", &name, &password)];
 
         // no record and no login: nothing is trusted
         let mut gate = Gate::default();
@@ -654,13 +611,13 @@ mod test {
         // a new run, offline: the record is enough
         let mut gate = Gate::default();
         let index = gate.ensure(&keys(1), &file).unwrap();
-        assert_eq!(classify(index, &password), secret_of("a"));
+        assert_eq!(classify(index, &password), asks_for("a"));
 
         // a new run whose first sync relabels the password
         let mut gate = Gate::default();
         gate.saw(&[login("b", &password, &encrypted("x"))]);
         let index = gate.ensure(&keys(1), &file).unwrap();
-        assert_eq!(classify(index, &password), secret_of("a"));
+        assert_eq!(classify(index, &password), asks_for("a"));
 
         // another key, or an edited file, is refused
         assert!(Gate::default().ensure(&keys(2), &file).is_err());
@@ -675,7 +632,7 @@ mod test {
         gate.logged_in();
         gate.saw(&entries);
         let index = gate.ensure(&keys(1), &file).unwrap();
-        assert_eq!(classify(index, &password), secret_of("a"));
+        assert_eq!(classify(index, &password), asks_for("a"));
     }
 
     #[test]
@@ -695,10 +652,5 @@ mod test {
         assert!(!gate.take_unlock(peer(1, 2)));
         assert!(gate.take_unlock(peer(1, 1)));
         assert!(!gate.take_unlock(peer(1, 1)));
-
-        assert!(!gate.may_search(peer(1, 1)));
-        gate.allow_search(peer(1, 1));
-        assert!(gate.may_search(peer(1, 1)));
-        assert!(!gate.may_search(peer(1, 2)));
     }
 }

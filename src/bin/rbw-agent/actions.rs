@@ -588,9 +588,8 @@ async fn decrypt_cipher(
     let cipherstring = rbw::cipherstring::CipherString::new(cipherstring)
         .context("failed to parse encrypted secret")?;
     let index_file = gate_index_file().await?;
-    let policy = rbw::policy::Policy::load()?;
 
-    if needed_prompt(&state, &index_file, &policy, peer, &cipherstring)
+    if needed_prompt(&state, &index_file, peer, &cipherstring)
         .await?
         .is_some()
     {
@@ -598,8 +597,7 @@ async fn decrypt_cipher(
         // look again: the dialog we waited behind may have covered this
         // entry, and the agent may have been locked in the meantime
         if let Some(prompt) =
-            needed_prompt(&state, &index_file, &policy, peer, &cipherstring)
-                .await?
+            needed_prompt(&state, &index_file, peer, &cipherstring).await?
         {
             let res = authenticate(environment, &prompt).await;
             if let (Some(entry), Some(peer)) = (&prompt.entry, peer) {
@@ -628,38 +626,6 @@ async fn decrypt_cipher(
     Ok(plaintext)
 }
 
-pub async fn authorize_search(
-    sock: &mut crate::sock::Sock,
-    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    environment: &rbw::protocol::Environment,
-) -> anyhow::Result<()> {
-    // without knowing who asked there is nothing to tie the answer to
-    let Some(peer) = sock.peer() else {
-        return Err(anyhow::anyhow!(
-            "failed to identify the process that asked to search"
-        ));
-    };
-    if state.lock().await.needs_unlock() {
-        return Err(anyhow::anyhow!("agent is locked"));
-    }
-    let prompt = Prompt {
-        entry: None,
-        reason: format!(
-            "let {} read the notes and custom fields of all entries",
-            requester(Some(peer))
-        ),
-    };
-    {
-        let _prompt = PROMPT.lock().await;
-        authenticate(environment, &prompt).await?;
-    }
-    state.lock().await.gate.allow_search(peer);
-
-    respond_ack(sock).await?;
-
-    Ok(())
-}
-
 fn decrypt_entry_key(
     keys: &rbw::locked::Keys,
     entry_key: Option<&str>,
@@ -676,13 +642,12 @@ fn decrypt_entry_key(
     )))
 }
 
-// None when the value can be released as things stand: it is not a secret,
-// its entry is on the root-owned allowlist, or the user just approved the
-// same entry for the same process
+// None when the value can be released as things stand: it is not a secret of
+// an entry with master password reprompt, or the user just approved the same
+// entry for the same process
 async fn needed_prompt(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     index_file: &std::path::Path,
-    policy: &rbw::policy::Policy,
     peer: Option<crate::sock::Peer>,
     cipherstring: &rbw::cipherstring::CipherString,
 ) -> anyhow::Result<Option<Prompt>> {
@@ -692,13 +657,9 @@ async fn needed_prompt(
         return Err(anyhow::anyhow!("agent is locked"));
     };
     let index = state.gate.ensure(user_keys, index_file)?;
-    let (entry, reprompt, notes) = match index.classify(cipherstring) {
+    let entry = match index.classify(cipherstring) {
         crate::gate::Verdict::Silent => return Ok(None),
-        crate::gate::Verdict::Secret {
-            entry,
-            reprompt,
-            notes,
-        } => (entry, reprompt, notes),
+        crate::gate::Verdict::Ask { entry } => entry,
     };
     let name = entry
         .as_deref()
@@ -706,18 +667,6 @@ async fn needed_prompt(
         .cloned();
 
     if let Some(entry) = &entry {
-        // an entry with master password reprompt asks for exactly that,
-        // whatever the allowlist says
-        if policy.allows(entry) && !reprompt {
-            return Ok(None);
-        }
-        // the user just let this process search the notes of every entry
-        if notes
-            && !reprompt
-            && peer.is_some_and(|peer| state.gate.may_search(peer))
-        {
-            return Ok(None);
-        }
         match peer.and_then(|peer| state.gate.answer(entry, peer)) {
             Some(true) => return Ok(None),
             Some(false) => {
