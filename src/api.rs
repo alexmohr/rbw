@@ -776,6 +776,20 @@ pub struct CipherEdit {
     pub notes: Option<String>,
 }
 
+/// A new value for a custom field, with everything encrypted.
+#[derive(Debug)]
+pub struct FieldEdit {
+    pub key: Option<String>,
+    /// All fields of the local copy, as name and value.
+    pub old_fields: Vec<(Option<String>, Option<String>)>,
+    /// Which of them to change. None adds a hidden field.
+    pub index: Option<usize>,
+    pub name: String,
+    pub value: String,
+    /// What to remember in the password history, if anything.
+    pub history: Option<String>,
+}
+
 #[derive(serde::Deserialize, Debug)]
 struct FoldersRes {
     #[serde(rename = "Data", alias = "data")]
@@ -1316,6 +1330,18 @@ impl Client {
         Ok(())
     }
 
+    pub fn edit_field(
+        &self,
+        access_token: &str,
+        id: &str,
+        edit: &FieldEdit,
+    ) -> Result<()> {
+        self.update_cipher(access_token, id, |cipher| {
+            apply_field_edit(cipher, edit)
+        })?;
+        Ok(())
+    }
+
     pub fn remove(&self, access_token: &str, id: &str) -> Result<()> {
         let client = reqwest::blocking::Client::new();
         let res = client
@@ -1577,23 +1603,80 @@ fn apply_edit(cipher: &mut JsonMap, edit: &CipherEdit) -> Result<bool> {
         login.insert("password".to_string(), edit.password.clone().into());
         login.insert("passwordRevisionDate".to_string(), now.clone().into());
         if let Some(old_password) = &edit.old_password {
-            let entry = serde_json::json!({
-                "lastUsedDate": now,
-                "password": old_password,
-            });
-            match cipher
-                .get_mut("passwordHistory")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                Some(history) => history.insert(0, entry),
-                None => {
-                    cipher.insert(
-                        "passwordHistory".to_string(),
-                        vec![entry].into(),
-                    );
-                }
-            }
+            add_to_history(cipher, old_password, &now);
         }
+    }
+    Ok(true)
+}
+
+fn add_to_history(cipher: &mut JsonMap, password: &str, now: &str) {
+    let entry = serde_json::json!({
+        "lastUsedDate": now,
+        "password": password,
+    });
+    match cipher
+        .get_mut("passwordHistory")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        Some(history) => history.insert(0, entry),
+        None => {
+            cipher.insert("passwordHistory".to_string(), vec![entry].into());
+        }
+    }
+}
+
+fn apply_field_edit(cipher: &mut JsonMap, edit: &FieldEdit) -> Result<bool> {
+    let mut fields = match cipher.get("fields") {
+        None | Some(serde_json::Value::Null) => vec![],
+        Some(serde_json::Value::Array(fields)) => fields.clone(),
+        Some(_) => {
+            return Err(Error::EntryNotSupported {
+                reason: "the server sent its fields in an unknown format"
+                    .to_string(),
+            });
+        }
+    };
+    let text = |field: &serde_json::Value, name: &str| {
+        field
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(std::string::ToString::to_string)
+    };
+    // the index is only right for the fields of the local copy, and only
+    // there is it known that a new field doesn't exist yet
+    let current: Vec<_> = fields
+        .iter()
+        .map(|field| (text(field, "name"), text(field, "value")))
+        .collect();
+    if cipher.get("key").and_then(serde_json::Value::as_str)
+        != edit.key.as_deref()
+        || current != edit.old_fields
+    {
+        return Err(Error::EntryOutdated);
+    }
+
+    if let Some(index) = edit.index {
+        let Some(field) = fields
+            .get_mut(index)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return Err(Error::EntryOutdated);
+        };
+        field.insert("value".to_string(), edit.value.clone().into());
+    } else {
+        fields.push(serde_json::json!({
+            "type": FieldType::Hidden,
+            "name": edit.name,
+            "value": edit.value,
+            "linkedId": null,
+        }));
+    }
+    cipher.insert("fields".to_string(), fields.into());
+    if let Some(history) = &edit.history {
+        let now =
+            humantime::format_rfc3339_micros(std::time::SystemTime::now())
+                .to_string();
+        add_to_history(cipher, history, &now);
     }
     Ok(true)
 }
@@ -2083,6 +2166,108 @@ mod test {
             ));
             assert_eq!(requests.try_iter().flatten().count(), 0);
         }
+    }
+
+    fn cipher_with_fields() -> Value {
+        let mut cipher = cipher();
+        cipher["fields"] = json!([
+            {"type": 0, "name": "2.n0", "value": "2.v0", "linkedId": null},
+            {"type": 1, "name": "2.n1", "value": "2.v1", "linkedId": null},
+        ]);
+        cipher
+    }
+
+    fn field_edit() -> FieldEdit {
+        let field = |name: &str, value: &str| {
+            (Some(name.to_string()), Some(value.to_string()))
+        };
+        FieldEdit {
+            key: Some("2.entry-key".to_string()),
+            old_fields: vec![field("2.n0", "2.v0"), field("2.n1", "2.v1")],
+            index: Some(1),
+            name: "2.name".to_string(),
+            value: "2.new".to_string(),
+            history: Some("2.old".to_string()),
+        }
+    }
+
+    #[test]
+    fn edit_field_changes_only_that_field() {
+        let (client, requests) = serve(cipher_with_fields(), |_| {});
+        client.edit_field("good", ID, &field_edit()).unwrap();
+        let req = requests.try_iter().flatten().next().unwrap();
+        let mut expected = cipher_with_fields();
+        expected["fields"][1]["value"] = json!("2.new");
+        assert_eq!(req["passwordHistory"][0]["password"], json!("2.old"));
+        expected["passwordHistory"] = req["passwordHistory"].clone();
+        expected["lastKnownRevisionDate"] = cipher()["revisionDate"].clone();
+        expected["encryptedFor"] = json!(USER_ID);
+        expected.as_object_mut().unwrap().remove("attachments");
+        expected["login"].as_object_mut().unwrap().remove("uri");
+        assert_eq!(req, expected);
+    }
+
+    #[test]
+    fn edit_field_adds_a_hidden_field() {
+        let added = json!({
+            "type": 1, "name": "2.name", "value": "2.new", "linkedId": null
+        });
+        let add = FieldEdit {
+            index: None,
+            history: None,
+            ..field_edit()
+        };
+        let (client, requests) = serve(cipher_with_fields(), |_| {});
+        client.edit_field("good", ID, &add).unwrap();
+        let req = requests.try_iter().flatten().next().unwrap();
+        let mut fields = cipher_with_fields()["fields"].clone();
+        fields.as_array_mut().unwrap().push(added.clone());
+        assert_eq!(req["fields"], fields);
+
+        let mut cipher = cipher();
+        cipher["fields"] = Value::Null;
+        let (client, requests) = serve(cipher, |_| {});
+        let first = FieldEdit {
+            old_fields: vec![],
+            ..add
+        };
+        client.edit_field("good", ID, &first).unwrap();
+        let req = requests.try_iter().flatten().next().unwrap();
+        assert_eq!(req["fields"], json!([added]));
+    }
+
+    #[test]
+    fn edit_field_refuses_an_outdated_copy() {
+        let mut other_value = field_edit();
+        other_value.old_fields[0].1 = Some("2.older".to_string());
+        let mut unknown_field = field_edit();
+        unknown_field.old_fields.pop();
+        unknown_field.index = None;
+        let outdated = [
+            other_value,
+            unknown_field,
+            FieldEdit {
+                key: None,
+                ..field_edit()
+            },
+        ];
+        for edit in outdated {
+            let (client, requests) = serve(cipher_with_fields(), |_| {});
+            assert!(matches!(
+                client.edit_field("good", ID, &edit),
+                Err(Error::EntryOutdated)
+            ));
+            assert_eq!(requests.try_iter().flatten().count(), 0);
+        }
+    }
+
+    #[test]
+    fn edit_field_notices_a_lost_field() {
+        let (client, _requests) = serve(cipher_with_fields(), |c| {
+            c["fields"].as_array_mut().unwrap().pop();
+        });
+        let err = client.edit_field("good", ID, &field_edit()).unwrap_err();
+        assert!(err.to_string().contains("(fields)"), "{err}");
     }
 
     #[test]
