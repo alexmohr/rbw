@@ -130,6 +130,18 @@ pub enum Error {
         file: std::path::PathBuf,
     },
 
+    #[error("failed to load policy from {}", .file.display())]
+    LoadPolicy {
+        source: std::io::Error,
+        file: std::path::PathBuf,
+    },
+
+    #[error("failed to load policy from {}", .file.display())]
+    LoadPolicyJson {
+        source: serde_json::Error,
+        file: std::path::PathBuf,
+    },
+
     #[error("failed to load device id from {}", .file.display())]
     LoadDeviceId {
         source: tokio::io::Error,
@@ -192,6 +204,12 @@ pub enum Error {
 
     #[error("failed to decrypt")]
     RsaPkcs8 { source: rsa::pkcs8::Error },
+
+    #[error(
+        "{} must be owned by root and not writable by anyone else",
+        .file.display()
+    )]
+    UntrustedPolicy { file: std::path::PathBuf },
 
     #[error("failed to save config to {}", .file.display())]
     SaveConfig {

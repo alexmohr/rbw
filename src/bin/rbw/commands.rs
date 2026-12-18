@@ -1237,7 +1237,7 @@ pub fn config_show() -> anyhow::Result<()> {
 }
 
 pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
-    let mut config = rbw::config::Config::load()
+    let mut config = rbw::config::Config::load_unpinned()
         .unwrap_or_else(|_| rbw::config::Config::new());
     match key {
         "email" => config.email = Some(value.to_string()),
@@ -1284,7 +1284,7 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
 }
 
 pub fn config_unset(key: &str) -> anyhow::Result<()> {
-    let mut config = rbw::config::Config::load()
+    let mut config = rbw::config::Config::load_unpinned()
         .unwrap_or_else(|_| rbw::config::Config::new());
     match key {
         "email" => config.email = None,

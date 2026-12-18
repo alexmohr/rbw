@@ -59,7 +59,42 @@ impl Config {
         Self::default()
     }
 
+    // the config with the root-owned policy applied: what everything other
+    // than editing the config file itself must use
     pub fn load() -> Result<Self> {
+        Self::load_unpinned()?.pinned()
+    }
+
+    pub async fn load_async() -> Result<Self> {
+        Self::load_unpinned_async().await?.pinned()
+    }
+
+    fn pinned(mut self) -> Result<Self> {
+        let policy = crate::policy::Policy::load()?;
+        if policy.base_url.is_some() {
+            self.base_url = policy.base_url;
+            // derived from the pinned base url unless pinned themselves
+            self.identity_url = None;
+            self.ui_url = None;
+            self.notifications_url = None;
+        }
+        if policy.identity_url.is_some() {
+            self.identity_url = policy.identity_url;
+        }
+        if policy.ui_url.is_some() {
+            self.ui_url = policy.ui_url;
+        }
+        if policy.notifications_url.is_some() {
+            self.notifications_url = policy.notifications_url;
+        }
+        if let Some(pinentry) = policy.pinentry {
+            self.pinentry = pinentry;
+        }
+        Ok(self)
+    }
+
+    // the config file as it is on disk
+    pub fn load_unpinned() -> Result<Self> {
         let file = crate::dirs::config_file();
         let mut fh = std::fs::File::open(&file).map_err(|source| {
             Error::LoadConfig {
@@ -82,7 +117,7 @@ impl Config {
         Ok(slf)
     }
 
-    pub async fn load_async() -> Result<Self> {
+    async fn load_unpinned_async() -> Result<Self> {
         let file = crate::dirs::config_file();
         let mut fh =
             tokio::fs::File::open(&file).await.map_err(|source| {
