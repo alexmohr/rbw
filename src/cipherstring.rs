@@ -43,7 +43,11 @@ impl CipherString {
         match ty {
             2 => {
                 let parts: Vec<&str> = contents.split('|').collect();
-                if parts.len() < 2 || parts.len() > 3 {
+                // a type 2 cipherstring always carries a mac. without one
+                // it would decrypt unauthenticated, and the same ciphertext
+                // could be written in a second way, which anything that
+                // recognizes cipherstrings must not have to deal with
+                if parts.len() != 3 {
                     return Err(Error::InvalidCipherString {
                         reason: format!(
                             "type 2 cipherstring with {} parts",
@@ -91,6 +95,28 @@ impl CipherString {
                 }
             }
         }
+    }
+
+    // identifies the encrypted value independently of how the cipherstring
+    // was written
+    pub fn digest(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        let mut sha256 = sha2::Sha256::new();
+        match self {
+            Self::Symmetric { iv, ciphertext, .. } => {
+                sha256.update([2]);
+                sha256.update(
+                    u64::try_from(iv.len()).unwrap_or(u64::MAX).to_le_bytes(),
+                );
+                sha256.update(iv);
+                sha256.update(ciphertext);
+            }
+            Self::Asymmetric { ciphertext } => {
+                sha256.update([4]);
+                sha256.update(ciphertext);
+            }
+        }
+        sha256.finalize().into()
     }
 
     pub fn encrypt_symmetric(
@@ -290,6 +316,29 @@ fn pkcs7_unpad(b: &[u8]) -> Option<&[u8]> {
     }
 
     Some(&b[..b.len() - padding_len])
+}
+
+#[test]
+fn test_type_2_requires_mac() {
+    let iv = crate::base64::encode([0_u8; 16]);
+    let ct = crate::base64::encode([0_u8; 16]);
+    let mac = crate::base64::encode([0_u8; 32]);
+    assert!(CipherString::new(&format!("2.{iv}|{ct}|{mac}")).is_ok());
+    assert!(CipherString::new(&format!("2.{iv}|{ct}")).is_err());
+    assert!(CipherString::new(&format!("2.{iv}|{ct}|{mac}|{mac}")).is_err());
+}
+
+#[test]
+fn test_digest_ignores_nothing_but_the_mac() {
+    let iv = crate::base64::encode([1_u8; 16]);
+    let ct = crate::base64::encode([2_u8; 16]);
+    let other = crate::base64::encode([3_u8; 16]);
+    let mac = crate::base64::encode([0_u8; 32]);
+    let digest = |s: &str| CipherString::new(s).unwrap().digest();
+    let a = digest(&format!("2.{iv}|{ct}|{mac}"));
+    assert_eq!(a, digest(&format!("2.{iv}|{ct}|{mac}")));
+    assert_ne!(a, digest(&format!("2.{iv}|{other}|{mac}")));
+    assert_ne!(a, digest(&format!("2.{other}|{ct}|{mac}")));
 }
 
 #[test]
