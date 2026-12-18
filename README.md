@@ -116,6 +116,12 @@ the master password to unlock the agent, that also covers the first such
 entry the command reads. `rbw search` does not look at the notes and custom
 fields of these entries.
 
+`rbw reprompt <name>` turns the setting on. Nothing is decrypted for this
+except what is needed to find the entry (names, usernames, URIs and folders),
+and the rest of the entry is sent back to the server as it was. It refuses
+entries of an organization, since the setting would apply to all members.
+Turning it off is only possible in the official clients.
+
 To recognize these entries, the agent keeps a record of what it has seen in
 its syncs, authenticated with a key derived from your master key. It is
 created at `rbw login`. If it is missing or was changed, the agent refuses to
