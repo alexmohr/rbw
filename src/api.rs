@@ -780,6 +780,8 @@ struct CiphersPutReq {
     secure_note: Option<CipherSecureNote>,
     #[serde(rename = "passwordHistory")]
     password_history: Vec<CiphersPutReqHistory>,
+    // sent back as it was: the server takes a missing value for "off"
+    reprompt: CipherRepromptType,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -1328,6 +1330,7 @@ impl Client {
         notes: Option<&str>,
         folder_uuid: Option<&str>,
         history: &[crate::db::HistoryEntry],
+        reprompt: CipherRepromptType,
     ) -> Result<()> {
         let mut req = CiphersPutReq {
             ty: match data {
@@ -1361,6 +1364,7 @@ impl Client {
                     password: entry.password.clone(),
                 })
                 .collect(),
+            reprompt,
         };
         match data {
             crate::db::EntryData::Login {
@@ -1470,7 +1474,8 @@ impl Client {
     pub fn remove(&self, access_token: &str, id: &str) -> Result<()> {
         let client = reqwest::blocking::Client::new();
         let res = client
-            .delete(self.api_url(&format!("/ciphers/{id}")))
+            // to the trash, from where the official clients can restore it
+            .put(self.api_url(&format!("/ciphers/{id}/delete")))
             .header("Authorization", format!("Bearer {access_token}"))
             .send()
             .map_err(|source| Error::Reqwest { source })?;

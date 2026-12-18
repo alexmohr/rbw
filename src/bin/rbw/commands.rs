@@ -1775,6 +1775,31 @@ pub fn edit(
         find_entry(&db, name, username, folder, ignore_case)
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
 
+    // a value that couldn't be decrypted (the agent refused, or the prompt
+    // was cancelled) shows up as missing: saving then would erase it
+    let lost_password = matches!(
+        (&entry.data, &decrypted.data),
+        (
+            rbw::db::EntryData::Login {
+                password: Some(_),
+                ..
+            },
+            DecryptedData::Login { password: None, .. }
+        )
+    );
+    if lost_password || (entry.notes.is_some() && decrypted.notes.is_none()) {
+        return Err(anyhow::anyhow!(
+            "couldn't decrypt '{desc}', not editing it"
+        ));
+    }
+    // the agent encrypts with the user's or organization's key: an entry
+    // with its own key would end up with values it can't read
+    if entry.key.is_some() {
+        return Err(anyhow::anyhow!(
+            "'{desc}' has its own encryption key, which rbw can't edit yet"
+        ));
+    }
+
     let (data, fields, notes, history) = match &decrypted.data {
         DecryptedData::Login { password, .. } => {
             let mut contents =
@@ -1869,6 +1894,7 @@ pub fn edit(
         notes.as_deref(),
         entry.folder_id.as_deref(),
         &history,
+        entry.master_password_reprompt,
     )? {
         db.access_token = Some(access_token);
         save_db(&db)?;
