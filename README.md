@@ -118,9 +118,9 @@ fields of these entries.
 
 `rbw reprompt <name>` turns the setting on. Nothing is decrypted for this
 except what is needed to find the entry (names, usernames, URIs and folders),
-and the rest of the entry is sent back to the server as it was. It refuses
-entries of an organization, since the setting would apply to all members.
-Turning it off is only possible in the official clients.
+and the rest of the entry is sent back to the server as it was. For an entry
+of an organization, the setting applies to all of its members. Turning it off
+is only possible in the official clients.
 
 To recognize these entries, the agent keeps a record of what it has seen in
 its syncs, authenticated with a key derived from your master key. It is

@@ -1934,7 +1934,12 @@ pub fn reprompt(
     crate::actions::sync()?;
 
     if changed {
-        println!("turned on master password reprompt for '{found}'");
+        let shared = if entry.org_id.is_some() {
+            ", for all members of its organization"
+        } else {
+            ""
+        };
+        println!("turned on master password reprompt for '{found}'{shared}");
     } else {
         println!("master password reprompt was already on for '{found}'");
     }

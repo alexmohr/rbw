@@ -1524,24 +1524,16 @@ impl Client {
 type JsonMap = serde_json::Map<String, serde_json::Value>;
 
 fn enable_reprompt(cipher: &mut JsonMap) -> Result<bool> {
-    let unsupported = |reason: &str| Error::EntryNotSupported {
-        reason: reason.to_string(),
-    };
     match cipher.get("reprompt").and_then(serde_json::Value::as_u64) {
-        Some(0) => {}
-        Some(_) => return Ok(false),
-        None => {
-            return Err(unsupported("the server didn't send the setting"));
+        Some(0) => {
+            cipher.insert("reprompt".to_string(), 1.into());
+            Ok(true)
         }
+        Some(_) => Ok(false),
+        None => Err(Error::EntryNotSupported {
+            reason: "the server didn't send the setting".to_string(),
+        }),
     }
-    if cipher.get("organizationId").is_some_and(|id| !id.is_null()) {
-        return Err(unsupported(
-            "the entry belongs to an organization, and this would change it \
-             for all of its members",
-        ));
-    }
-    cipher.insert("reprompt".to_string(), 1.into());
-    Ok(true)
 }
 
 fn apply_edit(cipher: &mut JsonMap, edit: &CipherEdit) -> Result<bool> {
@@ -2013,7 +2005,6 @@ mod test {
     #[test]
     fn enable_reprompt_sends_nothing_for_unsupported_entries() {
         let cases = [
-            ("organizationId", json!("org")),
             ("name", Value::Null),
             ("reprompt", Value::Null),
             ("revisionDate", Value::Null),
