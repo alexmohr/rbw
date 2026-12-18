@@ -1499,14 +1499,19 @@ impl Client {
         access_token: &str,
         id: &str,
     ) -> Result<bool> {
-        let before = self.cipher_json(access_token, id)?;
-        let Some(req) = reprompt_req(&before)? else {
+        let path = format!("/ciphers/{id}");
+        let before = self.get_json(access_token, &path)?;
+        let Some(mut req) = reprompt_req(&before)? else {
             return Ok(false);
         };
+        // vaultwarden refuses requests without it
+        let profile = self.get_json(access_token, "/accounts/profile")?;
+        let user_id = profile.get("id").cloned().unwrap_or_default();
+        req.insert("encryptedFor".to_string(), user_id);
 
         let client = reqwest::blocking::Client::new();
         let res = client
-            .put(self.api_url(&format!("/ciphers/{id}")))
+            .put(self.api_url(&path))
             .header("Authorization", format!("Bearer {access_token}"))
             .json(&req)
             .send()
@@ -1523,14 +1528,14 @@ impl Client {
             }
         }
 
-        check_reprompt_saved(&before, &self.cipher_json(access_token, id)?)?;
+        check_reprompt_saved(&before, &self.get_json(access_token, &path)?)?;
         Ok(true)
     }
 
-    fn cipher_json(&self, access_token: &str, id: &str) -> Result<JsonMap> {
+    fn get_json(&self, access_token: &str, path: &str) -> Result<JsonMap> {
         let client = reqwest::blocking::Client::new();
         let res = client
-            .get(self.api_url(&format!("/ciphers/{id}")))
+            .get(self.api_url(path))
             .header("Authorization", format!("Bearer {access_token}"))
             .send()
             .map_err(|source| Error::Reqwest { source })?;
@@ -1919,6 +1924,7 @@ mod test {
     use std::io::{BufRead as _, Read as _, Write as _};
 
     const ID: &str = "8c5cdf2a-7b8f-4c53-b3f0-0f4d0b0f6f55";
+    const USER_ID: &str = "1f0a3c52-40a1-4c0b-9d3e-5a5f0c1b2d3e";
 
     fn cipher() -> Value {
         json!({
@@ -1968,8 +1974,12 @@ mod test {
                     assert_ne!(reader.read_line(&mut head).unwrap(), 0);
                 }
                 let head = head.to_lowercase();
-                assert!(head.contains(&format!(" /ciphers/{ID} ")));
+                let profile = head.contains(" /accounts/profile ");
+                assert!(
+                    profile || head.contains(&format!(" /ciphers/{ID} "))
+                );
 
+                let mut status = "200 OK";
                 let body = if head.starts_with("put ") {
                     let len = head
                         .lines()
@@ -1978,6 +1988,9 @@ mod test {
                     let mut buf = vec![0; len.parse().unwrap()];
                     reader.read_exact(&mut buf).unwrap();
                     let req: Value = serde_json::from_slice(&buf).unwrap();
+                    if req["encryptedFor"] != USER_ID {
+                        status = "422 Unprocessable Entity";
+                    }
                     for (name, value) in stored.as_object_mut().unwrap() {
                         if name != "attachments" {
                             *value =
@@ -1998,14 +2011,14 @@ mod test {
                     stored["attachments"][0]["url"] =
                         json!(format!("link {count}"));
                 }
-                let authorized =
-                    head.contains("authorization: bearer good\r\n");
-                let status = if authorized {
-                    "200 OK"
+                if !head.contains("authorization: bearer good\r\n") {
+                    status = "401 Unauthorized";
+                }
+                let res = if profile {
+                    json!({"id": USER_ID, "key": "2.user-key"}).to_string()
                 } else {
-                    "401 Unauthorized"
+                    stored.to_string()
                 };
-                let res = stored.to_string();
                 write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\
@@ -2026,13 +2039,14 @@ mod test {
         let (client, requests) = serve(cipher(), |_| {});
         assert!(client.enable_reprompt("good", ID).unwrap());
 
-        let requests: Vec<_> = requests.try_iter().collect();
+        let requests: Vec<_> = requests.try_iter().flatten().collect();
         let mut expected = cipher();
         expected["reprompt"] = json!(1);
         expected["lastKnownRevisionDate"] = cipher()["revisionDate"].clone();
+        expected["encryptedFor"] = json!(USER_ID);
         expected.as_object_mut().unwrap().remove("attachments");
         expected["login"].as_object_mut().unwrap().remove("uri");
-        assert_eq!(requests[1].as_ref(), Some(&expected));
+        assert_eq!(requests, [expected]);
 
         // the second time, there is nothing to do
         assert!(!client.enable_reprompt("good", ID).unwrap());
