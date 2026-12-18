@@ -7,6 +7,7 @@
 * The server urls and the pinentry program can be pinned in the root-owned
   `/etc/rbw/policy.json`. See "Pinning settings" in the README.
 * `rbw reprompt` turns on master password reprompt for an entry.
+* `rbw edit --field=<name>` sets a custom field, or adds it as a hidden one.
 
 ## Changed
 
