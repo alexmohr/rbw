@@ -15,7 +15,12 @@ pub const VERSION: u32 = {
     unwrap(&u32::from_str_radix(major, 10)) * 1_000_000
         + unwrap(&u32::from_str_radix(minor, 10)) * 1_000_000
         + unwrap(&u32::from_str_radix(patch, 10)) * 1_000_000
+        + REVISION
 };
+
+// changes of the protocol since the last release. An agent that doesn't know
+// `entry_key` in `Encrypt` would use the wrong key without an error.
+const REVISION: u32 = 1;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Request {
@@ -181,6 +186,7 @@ pub enum Action {
     },
     Encrypt {
         plaintext: String,
+        entry_key: Option<String>,
         org_id: Option<String>,
     },
     ClipboardStore {

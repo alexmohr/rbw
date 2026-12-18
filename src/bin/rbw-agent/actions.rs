@@ -888,6 +888,7 @@ pub async fn encrypt(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     plaintext: &str,
+    entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let state = state.lock().await;
@@ -896,15 +897,24 @@ pub async fn encrypt(
             "failed to find encryption keys in in-memory state"
         ));
     };
-    let cipherstring = rbw::cipherstring::CipherString::encrypt_symmetric(
-        keys,
-        plaintext.as_bytes(),
-    )
-    .context("failed to encrypt plaintext secret")?;
+    let cipherstring = encrypt_value(keys, entry_key, plaintext)?;
 
     respond_encrypt(sock, cipherstring.to_string()).await?;
 
     Ok(())
+}
+
+fn encrypt_value(
+    keys: &rbw::locked::Keys,
+    entry_key: Option<&str>,
+    plaintext: &str,
+) -> anyhow::Result<rbw::cipherstring::CipherString> {
+    let entry_key = decrypt_entry_key(keys, entry_key)?;
+    rbw::cipherstring::CipherString::encrypt_symmetric(
+        entry_key.as_ref().unwrap_or(keys),
+        plaintext.as_bytes(),
+    )
+    .context("failed to encrypt plaintext secret")
 }
 
 #[cfg(feature = "clipboard")]
@@ -1171,5 +1181,32 @@ mod test {
         assert_eq!(printable("a\nb\u{2028}c\u{202e}d\u{2066}", 10), "abcd");
         assert_eq!(printable("abc", 3), "abc");
         assert_eq!(printable("abcd", 3), "abc...");
+    }
+
+    fn keys(byte: u8) -> rbw::locked::Keys {
+        let mut data = rbw::locked::Vec::new();
+        data.extend(std::iter::repeat_n(byte, 64));
+        rbw::locked::Keys::new(data)
+    }
+
+    #[test]
+    fn encrypts_with_the_key_of_the_entry() {
+        let user_keys = keys(1);
+        let entry_key = rbw::cipherstring::CipherString::encrypt_symmetric(
+            &user_keys, &[2; 64],
+        )
+        .unwrap()
+        .to_string();
+
+        for (entry_key, expected) in
+            [(Some(entry_key.as_str()), keys(2)), (None, keys(1))]
+        {
+            let value =
+                encrypt_value(&user_keys, entry_key, "secret").unwrap();
+            assert_eq!(
+                value.decrypt_symmetric(&expected, None).unwrap(),
+                b"secret"
+            );
+        }
     }
 }
