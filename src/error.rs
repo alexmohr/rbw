@@ -160,6 +160,11 @@ pub enum Error {
     #[error("failed to parse match type {s}")]
     ParseMatchType { s: String },
 
+    #[error(
+        "the server asked for a key derivation that is too weak: {reason}"
+    )]
+    WeakKdf { reason: String },
+
     #[error("pbkdf2 requires at least 1 iteration (got 0)")]
     Pbkdf2ZeroIterations,
 
