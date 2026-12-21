@@ -180,9 +180,10 @@ out by running `rbw purge`, and you can explicitly lock the database by running
 `rbw lock` or `rbw stop-agent`.
 
 When a command has to unlock the database, the prompt says what it was asked to
-do, such as `Requested: get "example.com"`. A plain `rbw unlock` has nothing to
-show there, so scripts should call the command they need directly instead of
-running `rbw unlock` first.
+do, such as `Requested: get "example.com"`, and so do the prompts for the
+secrets that the same command reads afterwards. A plain `rbw unlock` has
+nothing to show there, so scripts should call the command they need directly
+instead of running `rbw unlock` first.
 
 `rbw help` can be used to get more information about the available
 functionality.

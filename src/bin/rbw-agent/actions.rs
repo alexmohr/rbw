@@ -486,11 +486,15 @@ fn unlock_desc(
     let mut desc = format!(
         "Unlock the local database for '{profile}', asked for by {requester}"
     );
-    if let Some(purpose) = purpose {
-        desc.push_str("\n\nRequested: ");
-        desc.push_str(&printable(purpose, 120));
-    }
+    desc.push_str(&requested(purpose));
     desc
+}
+
+// what the client said it wants, for the end of a prompt
+fn requested(purpose: Option<&str>) -> String {
+    purpose.map_or_else(String::new, |purpose| {
+        format!("\n\nRequested: {}", printable(purpose, 120))
+    })
 }
 
 pub async fn unlock(
@@ -499,7 +503,13 @@ pub async fn unlock(
     environment: &rbw::protocol::Environment,
     purpose: Option<&str>,
 ) -> anyhow::Result<()> {
-    unlock_state(state, environment, sock.peer(), purpose).await?;
+    let peer = sock.peer();
+    // also when already unlocked: the prompts for this process's requests
+    // show it
+    if let (Some(peer), Some(purpose)) = (peer, purpose) {
+        state.lock().await.gate.note_purpose(peer, purpose);
+    }
+    unlock_state(state, environment, peer, purpose).await?;
 
     respond_ack(sock).await?;
 
@@ -731,7 +741,11 @@ async fn needed_prompt(
         (Some(_), None) => "an entry whose name is not known".to_string(),
         (None, _) => "something that is not in the synced vault".to_string(),
     };
-    let reason = format!("release a secret of {what} to {}", requester(peer));
+    let reason = format!(
+        "release a secret of {what} to {}{}",
+        requester(peer),
+        requested(peer.and_then(|peer| state.gate.purpose(peer)))
+    );
     Ok(Some(Prompt { entry, reason }))
 }
 
