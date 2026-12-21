@@ -127,8 +127,14 @@ async fn handle_request(
             crate::actions::login(sock, state.clone(), &environment).await?;
             true
         }
-        rbw::protocol::Action::Unlock => {
-            crate::actions::unlock(sock, state.clone(), &environment).await?;
+        rbw::protocol::Action::Unlock { purpose } => {
+            crate::actions::unlock(
+                sock,
+                state.clone(),
+                &environment,
+                purpose.as_deref(),
+            )
+            .await?;
             true
         }
         rbw::protocol::Action::CheckLock => {

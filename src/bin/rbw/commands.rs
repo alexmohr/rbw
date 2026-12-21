@@ -1333,9 +1333,18 @@ pub fn login() -> anyhow::Result<()> {
 }
 
 pub fn unlock() -> anyhow::Result<()> {
+    unlock_with(None)
+}
+
+/// Unlocks with a prompt that says what the command is going to do.
+fn unlock_for(purpose: &str) -> anyhow::Result<()> {
+    unlock_with(Some(purpose))
+}
+
+fn unlock_with(purpose: Option<&str>) -> anyhow::Result<()> {
     ensure_agent()?;
     crate::actions::login()?;
-    crate::actions::unlock()?;
+    crate::actions::unlock(purpose)?;
 
     Ok(())
 }
@@ -1367,7 +1376,7 @@ pub fn list(fields: &[String], raw: bool) -> anyhow::Result<()> {
             .collect::<anyhow::Result<_>>()?
     };
 
-    unlock()?;
+    unlock_for("list the entries")?;
 
     let db = load_db()?;
     let mut entries: Vec<DecryptedListCipher> = db
@@ -1394,15 +1403,18 @@ pub fn get(
     ignore_case: bool,
     list_fields: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
-
-    let db = load_db()?;
-
     let desc = format!(
         "{}{}",
         user.map_or_else(String::new, |s| format!("{s}@")),
         needle
     );
+
+    unlock_for(&field.map_or_else(
+        || format!("get \"{desc}\""),
+        |field| format!("get the field \"{field}\" of \"{desc}\""),
+    ))?;
+
+    let db = load_db()?;
 
     let (_, decrypted) =
         find_entry(&db, needle, user, folder, ignore_case)
@@ -1495,7 +1507,7 @@ pub fn search(
             .collect::<anyhow::Result<_>>()?
     };
 
-    unlock()?;
+    unlock_for(&format!("search for \"{term}\""))?;
 
     let db = load_db()?;
 
@@ -1525,15 +1537,15 @@ pub fn code(
     clipboard: bool,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
-
-    let db = load_db()?;
-
     let desc = format!(
         "{}{}",
         user.map_or_else(String::new, |s| format!("{s}@")),
         needle
     );
+
+    unlock_for(&format!("get the code of \"{desc}\""))?;
+
+    let db = load_db()?;
 
     let (_, decrypted) =
         find_entry(&db, needle, user, folder, ignore_case)
@@ -1560,7 +1572,7 @@ pub fn add(
     uris: &[(String, Option<rbw::api::UriMatchType>)],
     folder: Option<&str>,
 ) -> anyhow::Result<()> {
-    unlock()?;
+    unlock_for(&format!("add \"{name}\""))?;
 
     let mut db = load_db()?;
     // unwrap is safe here because the call to unlock above is guaranteed to
@@ -1665,7 +1677,7 @@ pub fn generate(
     println!("{password}");
 
     if let Some(name) = name {
-        unlock()?;
+        unlock_for(&format!("add \"{name}\""))?;
 
         let mut db = load_db()?;
         // unwrap is safe here because the call to unlock above is guaranteed
@@ -1755,17 +1767,17 @@ pub fn edit(
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
-
-    let mut db = load_db()?;
-    let access_token = db.access_token.as_ref().unwrap();
-    let refresh_token = db.refresh_token.as_ref().unwrap();
-
     let desc = format!(
         "{}{}",
         username.map_or_else(String::new, |s| format!("{s}@")),
         name
     );
+
+    unlock_for(&format!("edit \"{desc}\""))?;
+
+    let mut db = load_db()?;
+    let access_token = db.access_token.as_ref().unwrap();
+    let refresh_token = db.refresh_token.as_ref().unwrap();
 
     let (entry, decrypted) =
         find_entry(&db, name, username, folder, ignore_case)
@@ -1871,17 +1883,17 @@ pub fn remove(
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
-
-    let mut db = load_db()?;
-    let access_token = db.access_token.as_ref().unwrap();
-    let refresh_token = db.refresh_token.as_ref().unwrap();
-
     let desc = format!(
         "{}{}",
         username.map_or_else(String::new, |s| format!("{s}@")),
         name
     );
+
+    unlock_for(&format!("remove \"{desc}\""))?;
+
+    let mut db = load_db()?;
+    let access_token = db.access_token.as_ref().unwrap();
+    let refresh_token = db.refresh_token.as_ref().unwrap();
 
     let (entry, _) = find_entry(&db, name, username, folder, ignore_case)
         .with_context(|| format!("couldn't find entry for '{desc}'"))?;
@@ -1905,17 +1917,17 @@ pub fn edit_field(
     ignore_case: bool,
     field: &str,
 ) -> anyhow::Result<()> {
-    unlock()?;
-
-    let mut db = load_db()?;
-    let access_token = db.access_token.as_ref().unwrap();
-    let refresh_token = db.refresh_token.as_ref().unwrap();
-
     let desc = format!(
         "{}{}",
         username.map_or_else(String::new, |s| format!("{s}@")),
         name
     );
+
+    unlock_for(&format!("edit the field \"{field}\" of \"{desc}\""))?;
+
+    let mut db = load_db()?;
+    let access_token = db.access_token.as_ref().unwrap();
+    let refresh_token = db.refresh_token.as_ref().unwrap();
 
     let (entry, decrypted) =
         find_entry(&db, name, username, folder, ignore_case)
@@ -2020,17 +2032,17 @@ pub fn reprompt(
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
-
-    let mut db = load_db()?;
-    let access_token = db.access_token.as_ref().unwrap();
-    let refresh_token = db.refresh_token.as_ref().unwrap();
-
     let desc = format!(
         "{}{}",
         username.map_or_else(String::new, |s| format!("{s}@")),
         name
     );
+
+    unlock_for(&format!("turn on master password reprompt for \"{desc}\""))?;
+
+    let mut db = load_db()?;
+    let access_token = db.access_token.as_ref().unwrap();
+    let refresh_token = db.refresh_token.as_ref().unwrap();
 
     let entry =
         find_encrypted_entry(&db, name, username, folder, ignore_case)
@@ -2069,15 +2081,15 @@ pub fn history(
     folder: Option<&str>,
     ignore_case: bool,
 ) -> anyhow::Result<()> {
-    unlock()?;
-
-    let db = load_db()?;
-
     let desc = format!(
         "{}{}",
         username.map_or_else(String::new, |s| format!("{s}@")),
         name
     );
+
+    unlock_for(&format!("get the password history of \"{desc}\""))?;
+
+    let db = load_db()?;
 
     let (_, decrypted) = find_entry(&db, name, username, folder, ignore_case)
         .with_context(|| format!("couldn't find entry for '{desc}'"))?;
