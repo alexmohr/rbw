@@ -133,7 +133,8 @@ What this does not protect against: something running as you can replace the
 prompt of its own. It can also read the access token from the cache directory
 and use it to change what is stored on the server, including turning off
 master password reprompt for an entry. The process name in the prompt is a
-hint, not a proof.
+hint, not a proof, and so is the text after "Requested" when unlocking: it is
+what the program says it wants.
 
 ### Pinning settings
 
@@ -174,6 +175,11 @@ necessary, so running `rbw login` when you are already logged in will do
 nothing, and similarly for `rbw unlock`. If necessary, you can explicitly log
 out by running `rbw purge`, and you can explicitly lock the database by running
 `rbw lock` or `rbw stop-agent`.
+
+When a command has to unlock the database, the prompt says what it was asked to
+do, such as `Requested: get "example.com"`. A plain `rbw unlock` has nothing to
+show there, so scripts should call the command they need directly instead of
+running `rbw unlock` first.
 
 `rbw help` can be used to get more information about the available
 functionality.

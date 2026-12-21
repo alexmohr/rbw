@@ -16,7 +16,8 @@
   after upgrading.
 * `rbw search` no longer looks at the notes and custom fields of entries with
   master password reprompt.
-* The prompt for the master password says which program caused it.
+* The prompt for the master password says which program caused it and, when
+  unlocking, what was requested, such as the name of the entry.
 * `rbw remove` moves the entry to the trash instead of deleting it for good.
 * `rbw edit` refuses empty input from something other than a terminal, which
   used to erase the password and the notes.
