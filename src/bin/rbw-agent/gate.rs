@@ -19,6 +19,8 @@ use hmac::Mac as _;
 
 const GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 // how often an unknown value may make the agent sync before asking
+// how long what a process said it wants is shown in its prompts
+const PURPOSE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 const RESYNC_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(60);
 
@@ -369,6 +371,12 @@ pub struct Gate {
     unlocks: std::collections::HashMap<crate::sock::Peer, std::time::Instant>,
     // when an unknown value last made the agent sync
     resynced: Option<std::time::Instant>,
+    // what each process said it is about to do when it asked to unlock, to
+    // show in the prompts for its later requests
+    purposes: std::collections::HashMap<
+        crate::sock::Peer,
+        (std::time::Instant, String),
+    >,
 }
 
 impl Gate {
@@ -446,6 +454,20 @@ impl Gate {
     // merged, e.g. the agent stopped while locked. one sync from the server
     // settles that; limited, so that a value the server doesn't have (or
     // being offline) doesn't cause a sync for every request
+    pub fn note_purpose(&mut self, peer: crate::sock::Peer, purpose: &str) {
+        let now = std::time::Instant::now();
+        self.purposes
+            .retain(|_, (at, _)| now.duration_since(*at) < PURPOSE_TTL);
+        self.purposes.insert(peer, (now, purpose.to_string()));
+    }
+
+    pub fn purpose(&self, peer: crate::sock::Peer) -> Option<&str> {
+        self.purposes
+            .get(&peer)
+            .filter(|(at, _)| at.elapsed() < PURPOSE_TTL)
+            .map(|(_, purpose)| purpose.as_str())
+    }
+
     pub fn may_resync(&mut self) -> bool {
         let now = std::time::Instant::now();
         if self
@@ -673,6 +695,17 @@ mod test {
         assert!(!gate.take_unlock(peer(1, 2)));
         assert!(gate.take_unlock(peer(1, 1)));
         assert!(!gate.take_unlock(peer(1, 1)));
+    }
+
+    #[test]
+    fn remembers_the_purpose_per_process() {
+        let mut gate = Gate::default();
+        let peer = crate::sock::Peer::for_test;
+        gate.note_purpose(peer(1, 1), "get \"a\"");
+        assert_eq!(gate.purpose(peer(1, 1)), Some("get \"a\""));
+        assert_eq!(gate.purpose(peer(1, 2)), None);
+        gate.note_purpose(peer(1, 1), "get \"b\"");
+        assert_eq!(gate.purpose(peer(1, 1)), Some("get \"b\""));
     }
 
     #[test]
