@@ -5,9 +5,11 @@ const LEN: usize = 4096;
 static REGION_LOCK_WORKS: std::sync::OnceLock<bool> =
     std::sync::OnceLock::new();
 
+// fields are dropped in order: the region has to be unlocked before the
+// allocator gets the memory back, which musl can unmap right away
 pub struct Vec {
-    data: Box<arrayvec::ArrayVec<u8, LEN>>,
     _lock: Option<region::LockGuard>,
+    data: Box<arrayvec::ArrayVec<u8, LEN>>,
 }
 
 impl Default for Vec {
