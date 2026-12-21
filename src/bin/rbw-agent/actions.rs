@@ -383,6 +383,7 @@ async fn unlock_state(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
     peer: Option<crate::sock::Peer>,
+    purpose: Option<&str>,
 ) -> anyhow::Result<()> {
     if state.lock().await.needs_unlock() {
         let db = load_db().await?;
@@ -425,12 +426,10 @@ async fn unlock_state(
             let password = rbw::pinentry::getpin(
                 &config_pinentry().await?,
                 "Master Password",
-                // a hint for the user about where the prompt comes from.
-                // it proves nothing: anything can show a window like this
-                &format!(
-                    "Unlock the local database for '{}', asked for by {}",
-                    rbw::dirs::profile(),
-                    requester(peer)
+                &unlock_desc(
+                    &rbw::dirs::profile(),
+                    &requester(peer),
+                    purpose,
                 ),
                 err.as_deref(),
                 environment,
@@ -476,12 +475,31 @@ async fn unlock_state(
     Ok(())
 }
 
+// a hint for the user about where the prompt comes from. it proves nothing:
+// anything can show a window like this, and the purpose is only what the
+// client says
+fn unlock_desc(
+    profile: &str,
+    requester: &str,
+    purpose: Option<&str>,
+) -> String {
+    let mut desc = format!(
+        "Unlock the local database for '{profile}', asked for by {requester}"
+    );
+    if let Some(purpose) = purpose {
+        desc.push_str("\n\nRequested: ");
+        desc.push_str(&printable(purpose, 120));
+    }
+    desc
+}
+
 pub async fn unlock(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
+    purpose: Option<&str>,
 ) -> anyhow::Result<()> {
-    unlock_state(state, environment, sock.peer()).await?;
+    unlock_state(state, environment, sock.peer(), purpose).await?;
 
     respond_ack(sock).await?;
 
@@ -1075,7 +1093,13 @@ pub async fn get_ssh_public_keys(
         state.set_timeout();
         state.last_environment().clone()
     };
-    unlock_state(state.clone(), &environment, peer).await?;
+    unlock_state(
+        state.clone(),
+        &environment,
+        peer,
+        Some("list the ssh keys"),
+    )
+    .await?;
 
     let db = load_db().await?;
     let mut pubkeys = Vec::new();
@@ -1113,7 +1137,12 @@ pub async fn find_ssh_private_key(
         state.set_timeout();
         state.last_environment().clone()
     };
-    unlock_state(state.clone(), &environment, peer).await?;
+    let purpose = format!(
+        "sign with the ssh key {}",
+        request_public_key
+            .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
+    );
+    unlock_state(state.clone(), &environment, peer, Some(&purpose)).await?;
 
     let request_bytes = request_public_key.to_bytes();
 
@@ -1181,6 +1210,19 @@ mod test {
         assert_eq!(printable("a\nb\u{2028}c\u{202e}d\u{2066}", 10), "abcd");
         assert_eq!(printable("abc", 3), "abc");
         assert_eq!(printable("abcd", 3), "abc...");
+    }
+
+    #[test]
+    fn unlock_desc_shows_the_purpose_on_one_line() {
+        assert_eq!(
+            unlock_desc("rbw", "rbw (pid 1)", None),
+            "Unlock the local database for 'rbw', asked for by rbw (pid 1)"
+        );
+        assert_eq!(
+            unlock_desc("rbw", "rbw (pid 1)", Some("get \"a\nb\"")),
+            "Unlock the local database for 'rbw', asked for by rbw (pid 1)\
+             \n\nRequested: get \"ab\""
+        );
     }
 
     fn keys(byte: u8) -> rbw::locked::Keys {

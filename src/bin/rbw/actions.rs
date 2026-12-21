@@ -10,8 +10,10 @@ pub fn login() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::Login)
 }
 
-pub fn unlock() -> anyhow::Result<()> {
-    simple_action(rbw::protocol::Action::Unlock)
+pub fn unlock(purpose: Option<&str>) -> anyhow::Result<()> {
+    simple_action(rbw::protocol::Action::Unlock {
+        purpose: purpose.map(std::string::ToString::to_string),
+    })
 }
 
 pub fn unlocked() -> anyhow::Result<()> {

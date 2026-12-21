@@ -19,8 +19,9 @@ pub const VERSION: u32 = {
 };
 
 // changes of the protocol since the last release. An agent that doesn't know
-// `entry_key` in `Encrypt` would use the wrong key without an error.
-const REVISION: u32 = 1;
+// `entry_key` in `Encrypt` would use the wrong key without an error, and one
+// that doesn't know `purpose` in `Unlock` would not show it.
+const REVISION: u32 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Request {
@@ -175,7 +176,11 @@ impl Environment {
 pub enum Action {
     Login,
     Register,
-    Unlock,
+    Unlock {
+        // what the client is about to do, to show in the prompt: the agent
+        // can't look up any names before it is unlocked
+        purpose: Option<String>,
+    },
     CheckLock,
     Lock,
     Sync,
