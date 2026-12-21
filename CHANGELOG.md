@@ -28,6 +28,10 @@
 
 ## Fixed
 
+* The agent asked for the master password for every lookup when the last sync
+  it took in was older than the local copy of the vault, which happens when it
+  is stopped while locked after a sync. It now syncs before asking about a
+  value it hasn't seen.
 * Master password reprompt could be skipped by removing the MAC from an
   encrypted value, and did not cover notes, custom fields and the password
   history.

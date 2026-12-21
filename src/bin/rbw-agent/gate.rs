@@ -18,6 +18,9 @@ use anyhow::Context as _;
 use hmac::Mac as _;
 
 const GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+// how often an unknown value may make the agent sync before asking
+const RESYNC_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
 
 #[derive(
     serde::Serialize,
@@ -364,6 +367,8 @@ pub struct Gate {
     // processes whose request made the user type the master password to
     // unlock: that answer also covers the first entry they ask for
     unlocks: std::collections::HashMap<crate::sock::Peer, std::time::Instant>,
+    // when an unknown value last made the agent sync
+    resynced: Option<std::time::Instant>,
 }
 
 impl Gate {
@@ -435,6 +440,22 @@ impl Gate {
         self.unlocks
             .retain(|_, at| now.duration_since(*at) < GRANT_TTL);
         self.unlocks.remove(&peer).is_some()
+    }
+
+    // a value can be unknown only because the sync that showed it was never
+    // merged, e.g. the agent stopped while locked. one sync from the server
+    // settles that; limited, so that a value the server doesn't have (or
+    // being offline) doesn't cause a sync for every request
+    pub fn may_resync(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if self
+            .resynced
+            .is_some_and(|at| now.duration_since(at) < RESYNC_INTERVAL)
+        {
+            return false;
+        }
+        self.resynced = Some(now);
+        true
     }
 
     pub fn remember(
@@ -652,5 +673,15 @@ mod test {
         assert!(!gate.take_unlock(peer(1, 2)));
         assert!(gate.take_unlock(peer(1, 1)));
         assert!(!gate.take_unlock(peer(1, 1)));
+    }
+
+    #[test]
+    fn an_unknown_value_syncs_at_most_once_a_minute() {
+        let mut gate = Gate::default();
+        assert!(gate.may_resync());
+        assert!(!gate.may_resync());
+        gate.resynced = std::time::Instant::now()
+            .checked_sub(RESYNC_INTERVAL + std::time::Duration::from_secs(1));
+        assert!(gate.may_resync());
     }
 }

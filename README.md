@@ -106,7 +106,10 @@ Bitwarden, `rbw-agent` asks for the master password again, through
 ssh public keys are still released without asking. Everything else in the
 entry (passwords, TOTP secrets, notes, custom fields, cards, identities, ssh
 private keys, password history) is a secret. The agent also asks for any
-encrypted value that it has not seen in a sync of its own.
+encrypted value that it has not seen in a sync of its own. Before it asks about
+such a value, it syncs once, at most once a minute, in case the value comes
+from a sync that it could not take in, such as one that happened while it was
+locked and before it was stopped.
 
 The prompt names the entry and the program that asked. An answer covers the
 other secrets of the same entry for the same process for ten seconds, so
