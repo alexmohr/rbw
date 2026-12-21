@@ -607,10 +607,18 @@ async fn decrypt_cipher(
         .context("failed to parse encrypted secret")?;
     let index_file = gate_index_file().await?;
 
-    if needed_prompt(&state, &index_file, peer, &cipherstring)
-        .await?
-        .is_some()
+    let mut prompt =
+        needed_prompt(&state, &index_file, peer, &cipherstring).await?;
+    if matches!(prompt, Some(Prompt { entry: None, .. }))
+        && state.lock().await.gate.may_resync()
     {
+        if let Err(e) = sync(None, state.clone()).await {
+            log::warn!("failed to sync for an unknown value: {e:#}");
+        }
+        prompt =
+            needed_prompt(&state, &index_file, peer, &cipherstring).await?;
+    }
+    if prompt.is_some() {
         let _prompt = PROMPT.lock().await;
         // look again: the dialog we waited behind may have covered this
         // entry, and the agent may have been locked in the meantime
