@@ -96,6 +96,29 @@ configuration options:
 * `pinentry`: The
   [pinentry](https://www.gnupg.org/related_software/pinentry/index.html)
   executable to use. Defaults to `pinentry`.
+* `touch_id`: Set to `true` to unlock with Touch ID instead of the master
+  password. Only on macOS. Defaults to `false`. See "Touch ID" below.
+
+### Touch ID
+
+On a Mac with Touch ID, `rbw config set touch_id true` lets a fingerprint
+unlock the agent. The next time you type the master password, the agent
+encrypts the vault key to a new key in the Secure Enclave, which only works
+after a fingerprint match, and stores the result next to the local copy of the
+vault. The master password itself is not stored.
+
+If you cancel the Touch ID dialog, or it can't be used (for example because
+the lid is closed), the agent asks for the master password through `pinentry`.
+Adding or removing a fingerprint makes the stored key unusable; the next unlock
+with the master password replaces it. `rbw config unset touch_id` and `rbw
+purge` delete it.
+
+A fingerprint only unlocks the agent. Entries with master password reprompt
+still ask for the master password, also right after unlocking with Touch ID.
+
+The enclave key is not tied to `rbw-agent`: something running as you can read
+the stored file and show a Touch ID dialog of its own, and if you approve that,
+it has the vault key. Look at what the dialog says before you touch the sensor.
 
 ### Master password reprompt
 
