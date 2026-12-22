@@ -1268,6 +1268,17 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
             config.sync_interval = interval;
         }
         "pinentry" => config.pinentry = value.to_string(),
+        "touch_id" => {
+            let touch_id = value
+                .parse()
+                .context("failed to parse value for touch_id")?;
+            if touch_id && !cfg!(target_os = "macos") {
+                return Err(anyhow::anyhow!(
+                    "touch_id is only available on macos"
+                ));
+            }
+            config.touch_id = touch_id;
+        }
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -1278,6 +1289,9 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
     // base_url` as the first operation), and stop_agent() already handles the
     // agent not running case gracefully.
     stop_agent()?;
+    if key == "touch_id" && !config.touch_id {
+        remove_touch_id()?;
+    }
 
     Ok(())
 }
@@ -1297,6 +1311,7 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
             config.lock_timeout = rbw::config::default_lock_timeout();
         }
         "pinentry" => config.pinentry = rbw::config::default_pinentry(),
+        "touch_id" => config.touch_id = false,
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -1307,6 +1322,9 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
     // base_url` as the first operation), and stop_agent() already handles the
     // agent not running case gracefully.
     stop_agent()?;
+    if key == "touch_id" && !config.touch_id {
+        remove_touch_id()?;
+    }
 
     Ok(())
 }
@@ -2109,6 +2127,7 @@ pub fn lock() -> anyhow::Result<()> {
 pub fn purge() -> anyhow::Result<()> {
     stop_agent()?;
 
+    remove_touch_id()?;
     remove_db()?;
 
     Ok(())
@@ -2844,6 +2863,20 @@ fn save_db(db: &rbw::db::Db) -> anyhow::Result<()> {
                 .map_err(anyhow::Error::new)
         },
     )
+}
+
+// the file is only of use while touch_id is on, and it holds the vault key
+fn remove_touch_id() -> anyhow::Result<()> {
+    let config = rbw::config::Config::load()?;
+    let Some(email) = &config.email else {
+        return Ok(());
+    };
+    let file = rbw::dirs::touch_id_file(&config.server_name(), email);
+    match std::fs::remove_file(&file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e)
+            .with_context(|| format!("failed to remove {}", file.display())),
+        _ => Ok(()),
+    }
 }
 
 fn remove_db() -> anyhow::Result<()> {
