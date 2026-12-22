@@ -109,11 +109,23 @@ pub fn unlock<S: std::hash::BuildHasher>(
         }
         Err(e) => return Err(e),
     };
+    let org_keys =
+        unlock_org_keys(&key, protected_private_key, protected_org_keys)?;
 
+    Ok((key, org_keys))
+}
+
+/// The part of `unlock` that doesn't need the master password. Fails if `key`
+/// is not the key of this vault.
+pub fn unlock_org_keys<S: std::hash::BuildHasher>(
+    key: &crate::locked::Keys,
+    protected_private_key: &str,
+    protected_org_keys: &std::collections::HashMap<String, String, S>,
+) -> Result<std::collections::HashMap<String, crate::locked::Keys>> {
     let protected_private_key =
         crate::cipherstring::CipherString::new(protected_private_key)?;
     let private_key = crate::locked::PrivateKey::new(
-        protected_private_key.decrypt_locked_symmetric(&key)?,
+        protected_private_key.decrypt_locked_symmetric(key)?,
     );
 
     let mut org_keys = std::collections::HashMap::new();
@@ -126,7 +138,7 @@ pub fn unlock<S: std::hash::BuildHasher>(
         org_keys.insert(org_id.clone(), org_key);
     }
 
-    Ok((key, org_keys))
+    Ok(org_keys)
 }
 
 pub async fn sync(
