@@ -21,8 +21,9 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - run: TARGET_CC=clang-18 TARGET_AR=llvm-ar-18 cargo build --all-targets --all-features --target x86_64-unknown-linux-musl
+  # not macos-latest: jobs for the arm64 runners were never picked up
   build-macos:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v3
       - uses: dtolnay/rust-toolchain@stable
@@ -51,7 +52,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - run: TARGET_CC=clang-18 TARGET_AR=llvm-ar-18 cargo test --all-features --target x86_64-unknown-linux-musl
   test-macos:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v3
       - uses: dtolnay/rust-toolchain@stable
