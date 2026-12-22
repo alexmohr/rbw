@@ -55,6 +55,14 @@ pub fn gate_index_file(server: &str, email: &str) -> std::path::PathBuf {
     cache_dir().join(format!("{server}:{email}.gate.json"))
 }
 
+// the vault key, encrypted to a key in the secure enclave
+pub fn touch_id_file(server: &str, email: &str) -> std::path::PathBuf {
+    let server =
+        percent_encoding::percent_encode(server.as_bytes(), INVALID_PATH)
+            .to_string();
+    cache_dir().join(format!("{server}:{email}.touch-id.json"))
+}
+
 pub fn pid_file() -> std::path::PathBuf {
     runtime_dir().join("pidfile")
 }
