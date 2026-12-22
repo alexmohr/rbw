@@ -367,6 +367,7 @@ async fn login_success(
     match res {
         Ok((keys, org_keys)) => {
             let index_file = gate_index_file().await?;
+            store_touch_id(&keys).await;
             let mut state = state.lock().await;
             let state = &mut *state;
             state.gate.ensure(&keys, &index_file)?;
@@ -413,6 +414,34 @@ async fn unlock_state(
         };
 
         let email = config_email().await?;
+        let desc =
+            unlock_desc(&rbw::dirs::profile(), &requester(peer), purpose);
+
+        if let Some(file) = touch_id_file().await? {
+            let _prompt = PROMPT.lock().await;
+            // the dialog we waited behind may have unlocked it
+            if !state.lock().await.needs_unlock() {
+                return Ok(());
+            }
+            match touch_id_unlock(
+                file,
+                &desc,
+                &protected_private_key,
+                &db.protected_org_keys,
+            )
+            .await
+            {
+                // not noted as unlocked_by: a fingerprint doesn't stand in
+                // for the master password of an entry with reprompt
+                Ok(Some((keys, org_keys))) => {
+                    return unlock_success(state, keys, org_keys).await;
+                }
+                Ok(None) => {}
+                // cancelled, changed fingerprints, closed lid, a new vault
+                // key: the master password works for all of them
+                Err(e) => log::warn!("failed to unlock with touch id: {e:#}"),
+            }
+        }
 
         let mut err_msg = None;
         for i in 1_u8..=3 {
@@ -426,11 +455,7 @@ async fn unlock_state(
             let password = rbw::pinentry::getpin(
                 &config_pinentry().await?,
                 "Master Password",
-                &unlock_desc(
-                    &rbw::dirs::profile(),
-                    &requester(peer),
-                    purpose,
-                ),
+                &desc,
                 err.as_deref(),
                 environment,
                 true,
@@ -449,6 +474,7 @@ async fn unlock_state(
                 &db.protected_org_keys,
             ) {
                 Ok((keys, org_keys)) => {
+                    store_touch_id(&keys).await;
                     unlock_success(state.clone(), keys, org_keys).await?;
                     // the master password was just typed for this
                     // process: don't ask for it again for the one entry
@@ -473,6 +499,62 @@ async fn unlock_state(
     }
 
     Ok(())
+}
+
+async fn touch_id_unlock(
+    file: std::path::PathBuf,
+    desc: &str,
+    protected_private_key: &str,
+    protected_org_keys: &std::collections::HashMap<String, String>,
+) -> anyhow::Result<
+    Option<(
+        rbw::locked::Keys,
+        std::collections::HashMap<String, rbw::locked::Keys>,
+    )>,
+> {
+    let reason = touch_id_reason(desc);
+    let Some(keys) = tokio::task::spawn_blocking(move || {
+        crate::touch_id::load(&file, &reason)
+    })
+    .await??
+    else {
+        return Ok(None);
+    };
+    let org_keys = rbw::actions::unlock_org_keys(
+        &keys,
+        protected_private_key,
+        protected_org_keys,
+    )
+    .context("the stored key doesn't fit the vault")?;
+    Ok(Some((keys, org_keys)))
+}
+
+// macos puts '"rbw-agent" is trying to' in front
+fn touch_id_reason(desc: &str) -> String {
+    let mut reason = desc.to_string();
+    if let Some(first) = reason.get_mut(..1) {
+        first.make_ascii_lowercase();
+    }
+    reason
+}
+
+// call this only with keys that the master password just unlocked. a failure
+// is no reason to refuse the unlock
+async fn store_touch_id(keys: &rbw::locked::Keys) {
+    let keys = keys.clone();
+    let res = async {
+        let Some(file) = touch_id_file().await? else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || {
+            crate::touch_id::store(&file, &keys)
+        })
+        .await?
+    }
+    .await;
+    if let Err(e) = res {
+        log::warn!("failed to set up touch id: {e:#}");
+    }
 }
 
 // a hint for the user about where the prompt comes from. it proves nothing:
@@ -1064,6 +1146,16 @@ async fn gate_index_file() -> anyhow::Result<std::path::PathBuf> {
     Ok(rbw::dirs::gate_index_file(&config.server_name(), email))
 }
 
+// None when touch id is turned off
+async fn touch_id_file() -> anyhow::Result<Option<std::path::PathBuf>> {
+    let config = rbw::config::Config::load_async().await?;
+    Ok(config
+        .email
+        .as_ref()
+        .filter(|_| config.touch_id)
+        .map(|email| rbw::dirs::touch_id_file(&config.server_name(), email)))
+}
+
 async fn config_base_url() -> anyhow::Result<String> {
     let config = rbw::config::Config::load_async().await?;
     Ok(config.base_url())
@@ -1244,6 +1336,14 @@ mod test {
             unlock_desc("rbw", "rbw (pid 1)", Some("get \"a\nb\"")),
             "Unlock the local database for 'rbw', asked for by rbw (pid 1)\
              \n\nRequested: get \"ab\""
+        );
+    }
+
+    #[test]
+    fn touch_id_reason_continues_a_sentence() {
+        assert_eq!(
+            touch_id_reason(&unlock_desc("rbw", "rbw (pid 1)", None)),
+            "unlock the local database for 'rbw', asked for by rbw (pid 1)"
         );
     }
 

@@ -10,6 +10,7 @@ mod sock;
 mod ssh_agent;
 mod state;
 mod timeout;
+mod touch_id;
 
 async fn tokio_main(
     startup_ack: Option<crate::daemon::StartupAck>,
