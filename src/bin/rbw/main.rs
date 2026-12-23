@@ -124,7 +124,11 @@ enum Opt {
             the password and notes. The editor to use is determined \
             by the value of the $VISUAL or $EDITOR environment variables.
             The first line will be saved as the password and the \
-            remainder will be saved as a note."
+            remainder will be saved as a note.\n\n\
+            With --ssh-key, read an unencrypted private key in the OpenSSH \
+            format from standard input instead, save it as an ssh key \
+            entry, which the built-in ssh agent can sign with, and print \
+            the public key."
     )]
     Add {
         #[arg(help = "Name of the password entry")]
@@ -139,6 +143,12 @@ enum Opt {
         uri: Vec<String>,
         #[arg(long, help = "Folder for the password entry")]
         folder: Option<String>,
+        #[arg(
+            long,
+            help = "Add an ssh key, read from standard input",
+            conflicts_with_all = ["user", "uri", "folder"]
+        )]
+        ssh_key: bool,
     },
 
     #[command(
@@ -404,9 +414,15 @@ fn main() {
         ),
         Opt::Add {
             name,
+            ssh_key: true,
+            ..
+        } => commands::add_ssh_key(&name),
+        Opt::Add {
+            name,
             user,
             uri,
             folder,
+            ssh_key: false,
         } => commands::add(
             &name,
             user.as_deref(),
