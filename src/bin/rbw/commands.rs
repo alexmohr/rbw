@@ -1682,6 +1682,70 @@ pub fn add(
     Ok(())
 }
 
+// what an ssh key entry holds besides the private key itself
+fn ssh_key_details(private_key: &str) -> anyhow::Result<(String, String)> {
+    use ssh_agent_lib::ssh_key;
+
+    let key = ssh_key::PrivateKey::from_openssh(private_key)
+        .context("not a private key in the OpenSSH format")?;
+    if key.is_encrypted() {
+        return Err(anyhow::anyhow!(
+            "the key has a passphrase, which the ssh agent can't ask for; \
+            the vault encrypts the key already"
+        ));
+    }
+    if !matches!(
+        key.key_data(),
+        ssh_key::private::KeypairData::Ed25519(_)
+            | ssh_key::private::KeypairData::Rsa(_)
+    ) {
+        return Err(anyhow::anyhow!(
+            "the ssh agent only signs with ed25519 and rsa keys"
+        ));
+    }
+    let public_key = key.public_key();
+    Ok((
+        public_key.to_openssh()?,
+        public_key.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+    ))
+}
+
+pub fn add_ssh_key(name: &str) -> anyhow::Result<()> {
+    let private_key = std::io::read_to_string(std::io::stdin())
+        .context("failed to read the key from stdin")?;
+    let (public_key, fingerprint) = ssh_key_details(&private_key)?;
+
+    unlock_for(&format!("add \"{name}\""))?;
+
+    let mut db = load_db()?;
+    let data = rbw::db::EntryData::SshKey {
+        private_key: Some(crate::actions::encrypt(&private_key, None, None)?),
+        public_key: Some(crate::actions::encrypt(&public_key, None, None)?),
+        fingerprint: Some(crate::actions::encrypt(&fingerprint, None, None)?),
+    };
+    let name = crate::actions::encrypt(name, None, None)?;
+
+    // unwrap is safe here because the call to unlock above is guaranteed to
+    // populate these or error
+    if let (Some(access_token), ()) = rbw::actions::add(
+        db.access_token.as_ref().unwrap(),
+        db.refresh_token.as_ref().unwrap(),
+        &name,
+        &data,
+        None,
+        None,
+    )? {
+        db.access_token = Some(access_token);
+        save_db(&db)?;
+    }
+
+    crate::actions::sync()?;
+
+    println!("{public_key}");
+
+    Ok(())
+}
+
 pub fn generate(
     name: Option<&str>,
     username: Option<&str>,
@@ -3024,6 +3088,48 @@ fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn ssh_keygen(args: &[&str]) -> (String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        let status = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-C", "a comment", "-f"])
+            .arg(&file)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let read = |file| std::fs::read_to_string(file).unwrap();
+        (read(file.clone()), read(file.with_extension("pub")))
+    }
+
+    #[test]
+    fn ssh_key_details_match_ssh_keygen() {
+        for args in [
+            &["-t", "ed25519", "-N", ""][..],
+            &["-t", "rsa", "-b", "2048", "-N", ""],
+        ] {
+            let (private, public) = ssh_keygen(args);
+            let details = ssh_key_details(&private).unwrap();
+            assert_eq!(details.0, public.trim());
+            assert!(details.1.starts_with("SHA256:"));
+        }
+    }
+
+    #[test]
+    fn refuses_ssh_keys_the_agent_cannot_use() {
+        let (locked, _) = ssh_keygen(&["-t", "ed25519", "-N", "secret"]);
+        let (ecdsa, public) = ssh_keygen(&["-t", "ecdsa", "-N", ""]);
+        for (key, reason) in [
+            (locked.as_str(), "passphrase"),
+            (&ecdsa, "only signs with"),
+            (&public, "not a private key"),
+            ("", "not a private key"),
+        ] {
+            let error = ssh_key_details(key).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
 
     #[test]
     fn test_find_field() {

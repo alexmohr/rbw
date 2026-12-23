@@ -248,6 +248,14 @@ If you're using a profile, the socket will be located at
 `XDG_RUNTIME_DIR`, such as on macOS, it is
 `"${TMPDIR%/}/rbw-$(id -u)/ssh-agent-socket"`.
 
+`rbw add --ssh-key <name>` adds a key from standard input and prints its public
+key. It must have no passphrase:
+
+```sh
+rbw add --ssh-key laptop < id_ed25519
+rbw reprompt laptop
+```
+
 With master password reprompt, reading the private key needs the master
 password, but signing with it does not: while the agent is unlocked, anything
 running as you can sign, as with `ssh-agent`. Each signature restarts the lock

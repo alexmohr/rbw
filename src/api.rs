@@ -657,11 +657,12 @@ struct CipherIdentity {
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CipherSshKey {
-    #[serde(rename = "PrivateKey", alias = "privateKey")]
+    #[serde(rename = "privateKey", alias = "PrivateKey")]
     private_key: Option<String>,
-    #[serde(rename = "PublicKey", alias = "publicKey")]
+    #[serde(rename = "publicKey", alias = "PublicKey")]
     public_key: Option<String>,
-    #[serde(rename = "Fingerprint", alias = "keyFingerprint")]
+    // the server only knows it as keyFingerprint
+    #[serde(rename = "keyFingerprint", alias = "Fingerprint")]
     fingerprint: Option<String>,
 }
 
@@ -760,6 +761,8 @@ struct CiphersPostReq {
     identity: Option<CipherIdentity>,
     #[serde(rename = "secureNote")]
     secure_note: Option<CipherSecureNote>,
+    #[serde(rename = "sshKey", skip_serializing_if = "Option::is_none")]
+    ssh_key: Option<CipherSshKey>,
     // vaultwarden refuses requests without it
     #[serde(rename = "encryptedFor")]
     encrypted_for: serde_json::Value,
@@ -1211,6 +1214,7 @@ impl Client {
             card: None,
             identity: None,
             secure_note: None,
+            ssh_key: None,
             encrypted_for: self.user_id(access_token)?,
         };
         match data {
@@ -1298,7 +1302,18 @@ impl Client {
             crate::db::EntryData::SecureNote => {
                 req.secure_note = Some(CipherSecureNote {});
             }
-            crate::db::EntryData::SshKey { .. } => unreachable!(),
+            crate::db::EntryData::SshKey {
+                private_key,
+                public_key,
+                fingerprint,
+            } => {
+                req.ty = 5;
+                req.ssh_key = Some(CipherSshKey {
+                    private_key: private_key.clone(),
+                    public_key: public_key.clone(),
+                    fingerprint: fingerprint.clone(),
+                });
+            }
         }
         let client = reqwest::blocking::Client::new();
         let res = client
@@ -2043,6 +2058,98 @@ mod test {
             }
         });
         (Client::new(&url, &url, &url, None), rx)
+    }
+
+    // Answers one request for the user id, then accepts one new entry.
+    fn serve_new() -> (Client, std::sync::mpsc::Receiver<Value>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut reader =
+                    std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                let head = head.to_lowercase();
+                if head.starts_with("post /ciphers ") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .unwrap();
+                    let mut buf = vec![0; len.parse().unwrap()];
+                    reader.read_exact(&mut buf).unwrap();
+                    tx.send(serde_json::from_slice(&buf).unwrap()).unwrap();
+                }
+                let res = json!({"id": USER_ID}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{res}",
+                    res.len()
+                )
+                .unwrap();
+            }
+        });
+        (Client::new(&url, &url, &url, None), rx)
+    }
+
+    #[test]
+    fn add_sends_an_ssh_key() {
+        let data = crate::db::EntryData::SshKey {
+            private_key: Some("2.private".to_string()),
+            public_key: Some("2.public".to_string()),
+            fingerprint: Some("2.fingerprint".to_string()),
+        };
+        let (client, requests) = serve_new();
+        client.add("good", "2.name", &data, None, None).unwrap();
+        let req = requests.recv().unwrap();
+        assert_eq!(req["type"], 5);
+        assert_eq!(req["name"], "2.name");
+        assert_eq!(req["encryptedFor"], USER_ID);
+        assert_eq!(req["login"], Value::Null);
+        assert_eq!(
+            req["sshKey"],
+            json!({
+                "privateKey": "2.private",
+                "publicKey": "2.public",
+                "keyFingerprint": "2.fingerprint"
+            })
+        );
+    }
+
+    #[test]
+    fn add_leaves_ssh_out_of_a_login() {
+        let data = crate::db::EntryData::Login {
+            username: None,
+            password: Some("2.password".to_string()),
+            totp: None,
+            uris: vec![],
+        };
+        let (client, requests) = serve_new();
+        client.add("good", "2.name", &data, None, None).unwrap();
+        let req = requests.recv().unwrap();
+        assert_eq!(req["type"], 1);
+        assert!(req.get("sshKey").is_none());
+    }
+
+    #[test]
+    fn reads_an_ssh_key_in_either_spelling() {
+        for names in [
+            ["privateKey", "publicKey", "keyFingerprint"],
+            ["PrivateKey", "PublicKey", "Fingerprint"],
+        ] {
+            let key: CipherSshKey = serde_json::from_value(
+                json!({names[0]: "a", names[1]: "b", names[2]: "c"}),
+            )
+            .unwrap();
+            assert_eq!(key.private_key.as_deref(), Some("a"));
+            assert_eq!(key.public_key.as_deref(), Some("b"));
+            assert_eq!(key.fingerprint.as_deref(), Some("c"));
+        }
     }
 
     #[test]
