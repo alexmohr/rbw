@@ -4,8 +4,8 @@ use aes::cipher::{
     BlockDecryptMut as _, BlockEncryptMut as _, KeyIvInit as _,
 };
 use hmac::Mac as _;
-use pkcs8::DecodePrivateKey as _;
 use rand::RngCore as _;
+use rsa::pkcs8::DecodePrivateKey as _;
 use zeroize::Zeroize as _;
 
 pub enum CipherString {
@@ -214,10 +214,10 @@ impl CipherString {
             let privkey_data = private_key.private_key();
             let privkey_data =
                 pkcs7_unpad(privkey_data).ok_or(Error::Padding)?;
-            let pkey = rsa::RsaPrivateKey::from_pkcs8_der(privkey_data)
+            let pkey = rsa::PrivateKey::from_pkcs8_der(privkey_data)
                 .map_err(|source| Error::RsaPkcs8 { source })?;
             let mut bytes = pkey
-                .decrypt(rsa::Oaep::new::<sha1::Sha1>(), ciphertext)
+                .oaep_decrypt::<sha1::Sha1>(ciphertext)
                 .map_err(|source| Error::Rsa { source })?;
 
             // XXX it'd be great if the rsa crate would let us decrypt
@@ -361,4 +361,58 @@ fn test_pkcs7_unpad() {
         let got = pkcs7_unpad(input);
         assert_eq!(got, expected);
     }
+}
+
+#[test]
+fn test_decrypt_locked_asymmetric() {
+    // both made with openssl
+    const KEY: &str = "\
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDYCnPCQAXbzFe2\
+aYt1lfyinYhZWAfH9V4PmJ3IWqb66qxzOcLsdLjASzErOhuTu0N1+mDgGqrH+b4i\
++m8xSmBz59kQdbk4zUP4QxNV//B8d+WfntU5FemEnLTMQmLRg4PoxtMZGnL6GZaV\
+hHibaFsYXTAJMNMZ5Ou8ba1bYyTOgGBaIn9WChf+NKuBvDkgbwCQk5hiCWT4S8Wq\
+EBD2TfsBU/AsiYel5ZWcAuMAwZts7BXqsAspKJTiqEGplBfVkaoTXuMaX6XdMwVp\
+XittaYpO4j+Zwp78Tja02x0EEwBLjuNRwBFjQ+etHwkmjuf7FA6zKKeu2T1lqkXa\
+RL+beW2JAgMBAAECggEAFFHHWXnUEzxA87MxnrmgrVrLvDt/X9tAIY9lJ7b/BZKU\
+7bF9F+hSiCOKWFp6xYZTbgFCo1FexrhCnd+YHba1I7GmxNmNtj34Kp2EcA5GfC56\
+tmyl+VyKPiLPDncf/Dy2Z2pr6GyIa+WEOEPhZByIlN4O6o5hDIpvcaWPLI1CpPlZ\
+2C8hmfx3w5gVYVRMvXAZBOIjKKEnBfL8vYMvNOvxu4P/N2+tu78BMwsrzGLesgUk\
+9dGRgeHmQo6AK9DWJbmJyNXroLKVz0j5pDg2FmiCg3IxnTu7DDAA3SBsl6v+5APO\
+098bTo4qkIJbdatO5qa7eI50FafKJfRNQwD6zIuwQQKBgQDu4AXPYbbthwpwI3HX\
+fczGzLa9eEvQUU1UaX/iFcWK+PPYujhCzbHv5l0qSmjWQLJKxleTsGHvw6zGBeqr\
+q0V/L10rEjb8TyF9bU2H6YFN/aZ0Z3d6fMm9cBjuhu5XCWrb9T6CdBpsHcXqJ08k\
+sJFR0rLw3g+ntR6nSMUapZ5s5QKBgQDnh1ySVmtY+mknNVqTZqCg43YwBU31X/mD\
+VtPEOEheciAvju/e3fxJwcJX4RivCoJESnMTJ5Cl7sY1mqYvQbv9mxb2t/6HQV5o\
+tA43lzxsVFxPdNqp5o4Qun0Ad82BOLnBmg73MTgOI1P49ADxjw2H6YROe+b/RfT5\
+zODrVZtX1QKBgBayXHr26t2ozhoXlBKIlnNxMg/QpUt23iUeHROLRAjPXMQD9aKL\
+TtPfjIyfI1TwMsCeFeYnhTa13e221DRZgrHx+yVDhsv0bNcxEoPOcQXLCwzWY+jU\
+gIqqYwQO+Ah3EZsysyzMAVKyhYKZF5EB4dznay8tukkSEYaNiITepa3tAoGBAJDH\
+7rV74Qj1HkhsbsV6CbxSQRfqWUO1znu5EhfD8k1NJJ9YzNsbCaa9yV/W3O6oraky\
+vR8fQK7iz4O5v24RtxLxpryFdl7yG61x2uocYqaDYm41bn+MMw5277AZOqMx68cL\
+JYyidKEyqlIlk2l6wUVaW2gQxvSetIB5A7VmBQw5AoGBAIm355yNCG8OAi5YcH45\
+ua3sBiq6hM+uFGoibpSP+LuAhgp/plpw8vxGPV26itsGTpn3dwaew5OlUPl1xGaK\
+2pUpwtJI+F9P+0tYTi2gXWLQCbFi4aLuSl4/Y9M2UQ6LFxv6bDrQ/+iXvU4LeF+C\
+ZcEpYnlx7M6DA6IUlePKlEEJ";
+    const CIPHERTEXT: &str = "\
+ekqwQSG+ARbNMjtAA2gjOxbs49kbAd2i8WwFJkASSjsaRPYMDCw0bJXy+ZWoxCDl\
+IBrLKkogtoiJT/U8vVp8XjgyFEgaWZTtRthexfv5zkX/iBb6Hl6JLbMBODWZ/0ku\
+7Xx78plFogTrXLsNAixyC8esRl228M4Y+vE2efInGADajQYpEMTEpAzSoV2Eb2yt\
+dxneIKLUqo6rFKJva55PYqqBJj4omYMX8CoJ0CWgLf3UgkXv59yFn5A+SalyvmqV\
+UiBa3E1YPHWQPsm0OvDVlSY33ZTEQpk3JGrlOHVfnpPEThGdW2zXHZB/BvvRajan\
+QpgJCjkY3xfB63m62rKfoQ==";
+
+    let mut key = crate::locked::Vec::new();
+    key.extend(crate::base64::decode(KEY).unwrap().into_iter());
+    let padding = 16 - key.data().len() % 16;
+    key.extend(std::iter::repeat_n(u8::try_from(padding).unwrap(), padding));
+    let key = crate::locked::PrivateKey::new(key);
+
+    let decrypt = |ciphertext| {
+        CipherString::Asymmetric { ciphertext }
+            .decrypt_locked_asymmetric(&key)
+    };
+    let mut ciphertext = crate::base64::decode(CIPHERTEXT).unwrap();
+    assert_eq!(decrypt(ciphertext.clone()).unwrap().data(), b"org key");
+    ciphertext[100] ^= 1;
+    assert!(matches!(decrypt(ciphertext), Err(Error::Rsa { .. })));
 }
