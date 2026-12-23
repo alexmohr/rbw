@@ -136,11 +136,13 @@ locked and before it was stopped.
 
 The prompt names the entry and the program that asked. An answer covers the
 other secrets of the same entry for the same process for ten seconds, so
-that `rbw get --full` asks once, and so does one `ssh` or `git` command
-that signs with a key from the vault. When a command first made you type
+that `rbw get --full` asks once. When a command first made you type
 the master password to unlock the agent, that also covers the first such
 entry the command reads. `rbw search` does not look at the notes and custom
 fields of these entries.
+
+Signing with an ssh key from the vault does not ask, because the key does not
+leave the agent: see "SSH Agent" below.
 
 `rbw reprompt <name>` turns the setting on. Nothing is decrypted for this
 except what is needed to find the entry (names, usernames, URIs and folders),
@@ -242,7 +244,23 @@ export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/rbw/ssh-agent-socket"
 ```
 
 If you're using a profile, the socket will be located at
-`"XDG_RUNTIME_DIR/rbw-<profile>/ssh-agent-socket"`.
+`"XDG_RUNTIME_DIR/rbw-<profile>/ssh-agent-socket"`. Without
+`XDG_RUNTIME_DIR`, such as on macOS, it is
+`"${TMPDIR%/}/rbw-$(id -u)/ssh-agent-socket"`.
+
+With master password reprompt, reading the private key needs the master
+password, but signing with it does not: while the agent is unlocked, anything
+running as you can sign, as with `ssh-agent`. Each signature restarts the lock
+timeout. When the agent is locked, `ssh` waits until you unlock it.
+
+The agent offers every ssh key in the vault. To use only one of them, save its
+public key and name it in `~/.ssh/config`:
+
+```
+Host *
+  IdentitiesOnly yes
+  IdentityFile ~/.ssh/laptop.pub
+```
 
 ### 2FA support
 

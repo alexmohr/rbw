@@ -68,6 +68,27 @@ pub enum Verdict {
     Ask { entry: Option<String> },
 }
 
+// what the agent does with a value after decrypting it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    // the value itself goes to the process that asked
+    Release,
+    // only a signature made with the value leaves the agent
+    Sign,
+}
+
+impl Verdict {
+    // Master password reprompt protects a secret from being read. Signing
+    // does not reveal the key, so there an unlocked agent is enough, like
+    // with ssh-agent. A value that is not known from a sync still asks.
+    pub fn for_use(self, usage: Use) -> Self {
+        match (usage, self) {
+            (Use::Sign, Self::Ask { entry: Some(_) }) => Self::Silent,
+            (_, verdict) => verdict,
+        }
+    }
+}
+
 #[derive(
     serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq,
 )]
@@ -586,6 +607,33 @@ mod test {
             classify(&index, &encrypted("never synced")),
             Verdict::Ask { entry: None }
         );
+    }
+
+    #[test]
+    fn signing_asks_only_for_unknown_keys() {
+        let (public, private) = (encrypted("public"), encrypted("private"));
+        let entry = rbw::db::Entry {
+            data: rbw::db::EntryData::SshKey {
+                private_key: Some(private.clone()),
+                public_key: Some(public.clone()),
+                fingerprint: None,
+            },
+            ..marked("a", &encrypted("name"), &private)
+        };
+        let index = Index::from_entries(&[entry]);
+
+        let known = classify(&index, &private);
+        assert_eq!(known.clone().for_use(Use::Release), asks_for("a"));
+        assert_eq!(known.for_use(Use::Sign), Verdict::Silent);
+        assert_eq!(classify(&index, &public), Verdict::Silent);
+
+        let unknown = classify(&index, &encrypted("never synced"));
+        for usage in [Use::Release, Use::Sign] {
+            assert_eq!(
+                unknown.clone().for_use(usage),
+                Verdict::Ask { entry: None }
+            );
+        }
     }
 
     #[test]

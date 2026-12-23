@@ -687,20 +687,22 @@ struct Prompt {
     reason: String,
 }
 
-async fn decrypt_cipher(
+pub async fn decrypt_cipher(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
     peer: Option<crate::sock::Peer>,
     cipherstring: &str,
     entry_key: Option<&str>,
     org_id: Option<&str>,
+    usage: crate::gate::Use,
 ) -> anyhow::Result<String> {
     let cipherstring = rbw::cipherstring::CipherString::new(cipherstring)
         .context("failed to parse encrypted secret")?;
     let index_file = gate_index_file().await?;
 
     let mut prompt =
-        needed_prompt(&state, &index_file, peer, &cipherstring).await?;
+        needed_prompt(&state, &index_file, peer, &cipherstring, usage)
+            .await?;
     if matches!(prompt, Some(Prompt { entry: None, .. }))
         && state.lock().await.gate.may_resync()
     {
@@ -708,14 +710,16 @@ async fn decrypt_cipher(
             log::warn!("failed to sync for an unknown value: {e:#}");
         }
         prompt =
-            needed_prompt(&state, &index_file, peer, &cipherstring).await?;
+            needed_prompt(&state, &index_file, peer, &cipherstring, usage)
+                .await?;
     }
     if prompt.is_some() {
         let _prompt = PROMPT.lock().await;
         // look again: the dialog we waited behind may have covered this
         // entry, and the agent may have been locked in the meantime
         if let Some(prompt) =
-            needed_prompt(&state, &index_file, peer, &cipherstring).await?
+            needed_prompt(&state, &index_file, peer, &cipherstring, usage)
+                .await?
         {
             let res = authenticate(environment, &prompt).await;
             if let (Some(entry), Some(peer)) = (&prompt.entry, peer) {
@@ -760,14 +764,15 @@ fn decrypt_entry_key(
     )))
 }
 
-// None when the value can be released as things stand: it is not a secret of
-// an entry with master password reprompt, or the user just approved the same
-// entry for the same process
+// None when the value can be used as things stand: it is not a secret of an
+// entry with master password reprompt, it only signs, or the user just approved
+// the same entry for the same process
 async fn needed_prompt(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     index_file: &std::path::Path,
     peer: Option<crate::sock::Peer>,
     cipherstring: &rbw::cipherstring::CipherString,
+    usage: crate::gate::Use,
 ) -> anyhow::Result<Option<Prompt>> {
     let mut state = state.lock().await;
     let state = &mut *state;
@@ -775,7 +780,7 @@ async fn needed_prompt(
         return Err(anyhow::anyhow!("agent is locked"));
     };
     let index = state.gate.ensure(user_keys, index_file)?;
-    let entry = match index.classify(cipherstring) {
+    let entry = match index.classify(cipherstring).for_use(usage) {
         crate::gate::Verdict::Silent => return Ok(None),
         crate::gate::Verdict::Ask { entry } => entry,
     };
@@ -999,6 +1004,7 @@ pub async fn decrypt(
         cipherstring,
         entry_key,
         org_id,
+        crate::gate::Use::Release,
     )
     .await?;
     respond_decrypt(sock, plaintext).await?;
@@ -1231,6 +1237,7 @@ pub async fn get_ssh_public_keys(
                 encrypted,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                crate::gate::Use::Release,
             )
             .await?;
 
@@ -1279,6 +1286,7 @@ pub async fn find_ssh_private_key(
                 public_key_enc,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                crate::gate::Use::Release,
             )
             .await?;
             let public_key_bytes =
@@ -1301,6 +1309,7 @@ pub async fn find_ssh_private_key(
                     private_key_enc,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
+                    crate::gate::Use::Sign,
                 )
                 .await?;
 
