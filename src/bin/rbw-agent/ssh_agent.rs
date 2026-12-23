@@ -148,3 +148,226 @@ impl ssh_agent_lib::agent::Session for SshSession {
         }
     }
 }
+
+#[cfg(test)]
+mod test {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const EMAIL: &str = "test@example.com";
+    const CHILD: &str = "RBW_TEST_SSH_AGENT";
+
+    fn keys() -> rbw::locked::Keys {
+        let mut key = rbw::locked::Vec::new();
+        key.extend(std::iter::repeat_n(1, 64));
+        rbw::locked::Keys::new(key)
+    }
+
+    fn encrypted(plaintext: &str) -> String {
+        rbw::cipherstring::CipherString::encrypt_symmetric(
+            &keys(),
+            plaintext.as_bytes(),
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    // The agent finds its files through the environment, which is shared by
+    // all tests, so this runs in a process of its own with an empty home.
+    #[test]
+    fn openssh_signs_without_a_prompt_while_unlocked() {
+        if let Some(dir) = std::env::var_os(CHILD) {
+            sign_in(std::path::Path::new(&dir));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(
+            std::env::current_exe().unwrap(),
+        )
+        .args([
+            "--exact",
+            "--nocapture",
+            "ssh_agent::test::openssh_signs_without_a_prompt_while_unlocked",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env("RBW_PROFILE", "t")
+        .env(CHILD, dir.path())
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(dir.path().join("done").exists());
+    }
+
+    #[tokio::main]
+    async fn sign_in(dir: &std::path::Path) {
+        for file in [
+            rbw::dirs::config_file(),
+            rbw::dirs::db_file("default", EMAIL),
+            rbw::dirs::ssh_agent_socket_file(),
+        ] {
+            assert!(file.starts_with(dir), "{}", file.display());
+        }
+        rbw::dirs::make_all().unwrap();
+
+        // notes that it was started, then cancels
+        let prompts = dir.join("prompts");
+        let pinentry = dir.join("pinentry");
+        std::fs::write(
+            &pinentry,
+            format!(
+                "#!/bin/sh\necho asked >> '{}'\necho OK\n\
+                 while read -r line; do case $line in\n\
+                 GETPIN*) echo 'ERR 83886179 cancelled';;\n\
+                 *) echo OK;;\nesac; done\n",
+                prompts.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &pinentry,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let asked = || {
+            std::fs::read_to_string(&prompts)
+                .map_or(0, |prompts| prompts.lines().count())
+        };
+
+        let mut config = rbw::config::Config::new();
+        config.email = Some(EMAIL.to_string());
+        config.pinentry = pinentry.to_str().unwrap().to_string();
+        config.save().unwrap();
+
+        let key = dir.join("key");
+        run(std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key));
+        let public = std::fs::read_to_string(dir.join("key.pub")).unwrap();
+        let private = encrypted(&std::fs::read_to_string(&key).unwrap());
+        // only the agent can sign from here on
+        std::fs::remove_file(&key).unwrap();
+
+        let mut db = rbw::db::Db::new();
+        db.kdf = Some(rbw::api::KdfType::Pbkdf2);
+        db.iterations = Some(600_000);
+        db.protected_key = Some(encrypted("unused"));
+        db.protected_private_key = Some(encrypted("unused"));
+        db.entries = vec![rbw::db::Entry {
+            id: "a".to_string(),
+            org_id: None,
+            folder: None,
+            folder_id: None,
+            name: encrypted("laptop"),
+            data: rbw::db::EntryData::SshKey {
+                private_key: Some(private.clone()),
+                public_key: Some(encrypted(public.trim())),
+                fingerprint: None,
+            },
+            fields: vec![],
+            notes: None,
+            history: vec![],
+            key: None,
+            master_password_reprompt: rbw::api::CipherRepromptType::Password,
+        }];
+        let server = rbw::config::Config::load().unwrap().server_name();
+        assert!(rbw::dirs::db_file(&server, EMAIL).starts_with(dir));
+        db.save(&server, EMAIL).unwrap();
+
+        let mut gate = crate::gate::Gate::default();
+        gate.logged_in();
+        gate.saw(&db.entries);
+        let hour = std::time::Duration::from_secs(3600);
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::state::State {
+                priv_key: Some(keys()),
+                org_keys: Some(std::collections::HashMap::new()),
+                timeout: crate::timeout::Timeout::new().0,
+                timeout_duration: hour,
+                sync_timeout: crate::timeout::Timeout::new().0,
+                sync_timeout_duration: hour,
+                notifications_handler: crate::notifications::Handler::new(),
+                gate,
+                last_environment: rbw::protocol::Environment::default(),
+                #[cfg(feature = "clipboard")]
+                clipboard: None,
+            },
+        ));
+        tokio::spawn(super::SshAgent::new(state.clone()).run());
+        let socket = rbw::dirs::ssh_agent_socket_file();
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let message = dir.join("message");
+        std::fs::write(&message, "hello").unwrap();
+        let sign = || {
+            let (dir, socket) = (dir.to_path_buf(), socket.clone());
+            let message = message.clone();
+            tokio::task::spawn_blocking(move || {
+                std::process::Command::new("ssh-keygen")
+                    .args(["-q", "-Y", "sign", "-n", "test", "-f"])
+                    .arg(dir.join("key.pub"))
+                    .arg(message)
+                    .env("SSH_AUTH_SOCK", socket)
+                    .output()
+                    .unwrap()
+            })
+        };
+
+        let output = sign().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(asked(), 0);
+        let signature = dir.join("message.sig");
+        run(std::process::Command::new("ssh-keygen")
+            .args(["-Y", "check-novalidate", "-n", "test", "-s"])
+            .arg(&signature)
+            .stdin(std::fs::File::open(&message).unwrap()));
+        std::fs::remove_file(&signature).unwrap();
+
+        // the signature must not have opened the key for reading
+        let environment = rbw::protocol::Environment::default();
+        crate::actions::decrypt_cipher(
+            state.clone(),
+            &environment,
+            None,
+            &private,
+            None,
+            None,
+            crate::gate::Use::Release,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(asked(), 1);
+
+        state.lock().await.clear();
+        assert!(!sign().await.unwrap().status.success());
+        assert!(!signature.exists());
+        assert!(asked() > 1);
+
+        std::fs::write(dir.join("done"), "").unwrap();
+    }
+
+    fn run(command: &mut std::process::Command) {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

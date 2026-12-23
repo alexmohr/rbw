@@ -18,6 +18,9 @@
   after upgrading.
 * `rbw search` no longer looks at the notes and custom fields of entries with
   master password reprompt.
+* The ssh agent signs without asking while `rbw-agent` is unlocked, also with
+  keys of entries that have master password reprompt. Reading such a key
+  still asks.
 * The prompt for the master password says which program caused it and, when
   unlocking, what was requested, such as the name of the entry.
 * `rbw remove` moves the entry to the trash instead of deleting it for good.
