@@ -8,6 +8,7 @@
   `/etc/rbw/policy.json`. See "Pinning settings" in the README.
 * `rbw reprompt` turns on master password reprompt for an entry.
 * `rbw edit --field=<name>` sets a custom field, or adds it as a hidden one.
+* `rbw remove --field=<name>` removes a custom field and keeps the entry.
 * `rbw add --ssh-key` adds an ssh key entry from a private key on standard
   input.
 * `rbw config set touch_id true` lets Touch ID unlock the agent on macOS. See
