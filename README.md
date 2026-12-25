@@ -222,6 +222,9 @@ URL to search for an entry with a matching website entry.
 
 `rbw edit <name> --field={field}` changes a custom field, or adds it as a hidden
 field. It opens an editor, or reads the value from standard input in a script.
+`rbw remove <name> --field={field}` removes a custom field and keeps the rest of
+the entry. The value of a hidden field stays in the password history, which
+`rbw history <name>` shows.
 
 *Note to users of the official Bitwarden server (at bitwarden.com)*: The
 official server has a tendency to detect command line traffic as bot traffic

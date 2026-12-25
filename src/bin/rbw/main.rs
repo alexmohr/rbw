@@ -230,10 +230,18 @@ enum Opt {
         field: Option<String>,
     },
 
-    #[command(about = "Remove a given entry", visible_alias = "rm")]
+    #[command(
+        about = "Remove a given entry, or one of its custom fields",
+        visible_alias = "rm"
+    )]
     Remove {
         #[command(flatten)]
         find_args: FindArgs,
+        #[arg(
+            long,
+            help = "Remove only this custom field, and keep the entry"
+        )]
+        field: Option<String>,
     },
 
     #[command(
@@ -483,12 +491,21 @@ fn main() {
                 find_args.ignorecase,
             ),
         },
-        Opt::Remove { find_args } => commands::remove(
-            find_args.needle,
-            find_args.user.as_deref(),
-            find_args.folder.as_deref(),
-            find_args.ignorecase,
-        ),
+        Opt::Remove { find_args, field } => match field {
+            Some(field) => commands::remove_field(
+                find_args.needle,
+                find_args.user.as_deref(),
+                find_args.folder.as_deref(),
+                find_args.ignorecase,
+                &field,
+            ),
+            None => commands::remove(
+                find_args.needle,
+                find_args.user.as_deref(),
+                find_args.folder.as_deref(),
+                find_args.ignorecase,
+            ),
+        },
         Opt::Reprompt { find_args } => commands::reprompt(
             find_args.needle,
             find_args.user.as_deref(),
