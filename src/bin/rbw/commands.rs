@@ -2007,14 +2007,11 @@ pub fn edit_field(
     unlock_for(&format!("edit the field \"{field}\" of \"{desc}\""))?;
 
     let mut db = load_db()?;
-    let access_token = db.access_token.as_ref().unwrap();
-    let refresh_token = db.refresh_token.as_ref().unwrap();
-
     let (entry, decrypted) =
         find_entry(&db, name, username, folder, ignore_case)
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
 
-    let index = find_field(&decrypted.fields, field)
+    let index = find_editable_field(&decrypted.fields, field)
         .with_context(|| format!("not editing '{desc}'"))?;
     let old_field = index.and_then(|index| decrypted.fields.get(index));
     let old_value = old_field.and_then(|field| field.value.as_deref());
@@ -2030,19 +2027,86 @@ pub fn edit_field(
         return Ok(());
     }
 
-    let encrypt = |value: &str| {
-        crate::actions::encrypt(
+    let value = encrypt_for(&entry, value)?;
+    let change = match index {
+        Some(index) => rbw::api::FieldChange::Set { index, value },
+        None => rbw::api::FieldChange::Add {
+            name: encrypt_for(&entry, field)?,
             value,
-            entry.key.as_deref(),
-            entry.org_id.as_deref(),
-        )
+        },
     };
-    // the official clients remember hidden fields in the same format
+    change_field(&mut db, &entry, &desc, old_field, change)
+}
+
+pub fn remove_field(
+    name: Needle,
+    username: Option<&str>,
+    folder: Option<&str>,
+    ignore_case: bool,
+    field: &str,
+) -> anyhow::Result<()> {
+    let desc = format!(
+        "{}{}",
+        username.map_or_else(String::new, |s| format!("{s}@")),
+        name
+    );
+
+    unlock_for(&format!("remove the field \"{field}\" of \"{desc}\""))?;
+
+    let mut db = load_db()?;
+    let (entry, decrypted) =
+        find_entry(&db, name, username, folder, ignore_case)
+            .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+
+    let (index, old_field) = find_field(&decrypted.fields, field)
+        .and_then(|found| {
+            found.with_context(|| {
+                format!("it has no custom field named '{field}'")
+            })
+        })
+        .with_context(|| format!("not changing '{desc}'"))?;
+
+    change_field(
+        &mut db,
+        &entry,
+        &desc,
+        Some(old_field),
+        rbw::api::FieldChange::Remove { index },
+    )
+}
+
+fn encrypt_for(
+    entry: &rbw::db::Entry,
+    value: &str,
+) -> anyhow::Result<String> {
+    crate::actions::encrypt(
+        value,
+        entry.key.as_deref(),
+        entry.org_id.as_deref(),
+    )
+}
+
+/// What the password history remembers of a field whose value goes away, in
+/// the format of the official clients.
+fn field_history(field: &DecryptedField) -> Option<String> {
+    if field.ty != Some(rbw::api::FieldType::Hidden) {
+        return None;
+    }
+    let name = field.name.as_deref()?;
+    let value = field.value.as_deref().filter(|value| !value.is_empty())?;
+    Some(format!("{name}: {value}"))
+}
+
+fn change_field(
+    db: &mut rbw::db::Db,
+    entry: &rbw::db::Entry,
+    desc: &str,
+    old_field: Option<&DecryptedField>,
+    change: rbw::api::FieldChange,
+) -> anyhow::Result<()> {
     let history = old_field
-        .filter(|field| field.ty == Some(rbw::api::FieldType::Hidden))
-        .and(old_value)
-        .filter(|old_value| !old_value.is_empty())
-        .map(|old_value| encrypt(&format!("{field}: {old_value}")))
+        .and_then(field_history)
+        .map(|history| encrypt_for(entry, &history))
         .transpose()?;
     let edit = rbw::api::FieldEdit {
         key: entry.key.clone(),
@@ -2051,12 +2115,12 @@ pub fn edit_field(
             .iter()
             .map(|field| (field.name.clone(), field.value.clone()))
             .collect(),
-        index,
-        name: encrypt(field)?,
-        value: encrypt(value)?,
+        change,
         history,
     };
 
+    let access_token = db.access_token.as_ref().unwrap();
+    let refresh_token = db.refresh_token.as_ref().unwrap();
     if let (Some(access_token), ()) = rbw::actions::edit_field(
         access_token,
         refresh_token,
@@ -2066,28 +2130,37 @@ pub fn edit_field(
     .with_context(|| format!("failed to change '{desc}'"))?
     {
         db.access_token = Some(access_token);
-        save_db(&db)?;
+        save_db(db)?;
     }
 
     crate::actions::sync()?;
     Ok(())
 }
 
-/// The position of the custom field with this name, if there is one.
-fn find_field(
-    fields: &[DecryptedField],
+/// The custom field with this name and its position, if there is one.
+fn find_field<'a>(
+    fields: &'a [DecryptedField],
     name: &str,
-) -> anyhow::Result<Option<usize>> {
+) -> anyhow::Result<Option<(usize, &'a DecryptedField)>> {
     let mut matches = fields
         .iter()
         .enumerate()
         .filter(|(_, field)| field.name.as_deref() == Some(name));
-    let Some((index, field)) = matches.next() else {
-        return Ok(None);
-    };
+    let found = matches.next();
     if matches.next().is_some() {
         return Err(anyhow::anyhow!("it has several fields named '{name}'"));
     }
+    Ok(found)
+}
+
+/// Like `find_field`, but only for fields whose value is free text.
+fn find_editable_field(
+    fields: &[DecryptedField],
+    name: &str,
+) -> anyhow::Result<Option<usize>> {
+    let Some((index, field)) = find_field(fields, name)? else {
+        return Ok(None);
+    };
     if !matches!(
         field.ty,
         Some(rbw::api::FieldType::Text | rbw::api::FieldType::Hidden)
@@ -3079,10 +3152,9 @@ fn generate_totp(secret: &str) -> anyhow::Result<String> {
 }
 
 fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
-    field.map_or_else(
-        || false,
-        |field| val_display_or_store(clipboard, &format!("{name}: {field}")),
-    )
+    field.is_some_and(|field| {
+        val_display_or_store(clipboard, &format!("{name}: {field}"))
+    })
 }
 
 #[cfg(test)]
@@ -3147,11 +3219,36 @@ mod test {
             field("twice", FieldType::Hidden),
             field("check", FieldType::Boolean),
         ];
-        assert_eq!(find_field(&fields, "text").unwrap(), Some(0));
-        assert_eq!(find_field(&fields, "hidden").unwrap(), Some(1));
+        let editable = |name| find_editable_field(&fields, name);
+        assert_eq!(editable("text").unwrap(), Some(0));
+        assert_eq!(editable("hidden").unwrap(), Some(1));
+        assert_eq!(editable("hid").unwrap(), None);
+        assert!(editable("twice").is_err());
+        assert!(editable("check").is_err());
+
+        let check = find_field(&fields, "check").unwrap();
+        assert_eq!(check, Some((4, &fields[4])));
         assert_eq!(find_field(&fields, "hid").unwrap(), None);
         assert!(find_field(&fields, "twice").is_err());
-        assert!(find_field(&fields, "check").is_err());
+    }
+
+    #[test]
+    fn test_field_history() {
+        use rbw::api::FieldType;
+
+        let history = |value: &str, ty| {
+            field_history(&DecryptedField {
+                name: Some("pin".to_string()),
+                value: Some(value.to_string()),
+                ty: Some(ty),
+            })
+        };
+        assert_eq!(
+            history("1234", FieldType::Hidden).as_deref(),
+            Some("pin: 1234")
+        );
+        assert_eq!(history("", FieldType::Hidden), None);
+        assert_eq!(history("1234", FieldType::Text), None);
     }
 
     #[test]
