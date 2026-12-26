@@ -1002,9 +1002,9 @@ impl DecryptedCipher {
     }
 }
 
-fn val_display_or_store(clipboard: bool, password: &str) -> bool {
+fn val_display_or_store(clipboard: bool, value: &str) -> bool {
     if clipboard {
-        match clipboard_store(password) {
+        match clipboard_store(value) {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("{e}");
@@ -1012,7 +1012,7 @@ fn val_display_or_store(clipboard: bool, password: &str) -> bool {
             }
         }
     } else {
-        println!("{password}");
+        println!("{value}");
         true
     }
 }
