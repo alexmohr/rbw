@@ -1,5 +1,14 @@
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    #[error("the request was denied or withdrawn")]
+    AuthRequestDenied,
+
+    #[error("the request was not answered in time")]
+    AuthRequestExpired,
+
+    #[error("the key for the request can't be used")]
+    AuthRequestKey,
+
     #[error("email address not set")]
     ConfigMissingEmail,
 

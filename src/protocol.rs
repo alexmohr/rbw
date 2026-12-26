@@ -20,8 +20,9 @@ pub const VERSION: u32 = {
 
 // changes of the protocol since the last release. An agent that doesn't know
 // `entry_key` in `Encrypt` would use the wrong key without an error, and one
-// that doesn't know `purpose` in `Unlock` would not show it.
-const REVISION: u32 = 2;
+// that doesn't know `purpose` in `Unlock` would not show it. A client that
+// doesn't know `Notice` would take it for the answer.
+const REVISION: u32 = 3;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Request {
@@ -205,6 +206,8 @@ pub enum Action {
 #[serde(tag = "type")]
 pub enum Response {
     Ack,
+    // something to show to the user; the actual response is still to come
+    Notice { message: String },
     Error { error: String },
     Decrypt { plaintext: String },
     Encrypt { cipherstring: String },

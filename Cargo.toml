@@ -104,6 +104,10 @@ security-framework-sys = "2.15.0"
 default = ["clipboard"]
 clipboard = ["arboard"]
 
+# generating an rsa key takes many seconds without this
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
 [lints.clippy]
 cargo = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }

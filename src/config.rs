@@ -20,6 +20,8 @@ pub struct Config {
     pub pinentry: String,
     #[serde(default)]
     pub touch_id: bool,
+    #[serde(default)]
+    pub phone_unlock: bool,
     pub client_cert_path: Option<std::path::PathBuf>,
     // backcompat, no longer generated in new configs
     #[serde(skip_serializing)]
@@ -39,6 +41,7 @@ impl Default for Config {
             sync_interval: default_sync_interval(),
             pinentry: default_pinentry(),
             touch_id: false,
+            phone_unlock: false,
             client_cert_path: None,
             device_id: None,
         }

@@ -380,11 +380,12 @@ async fn login_success(
     Ok(())
 }
 
-async fn unlock_state(
+pub async fn unlock_state(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
     peer: Option<crate::sock::Peer>,
     purpose: Option<&str>,
+    sock: Option<&mut crate::sock::Sock>,
 ) -> anyhow::Result<()> {
     if state.lock().await.needs_unlock() {
         let db = load_db().await?;
@@ -414,15 +415,33 @@ async fn unlock_state(
         };
 
         let email = config_email().await?;
-        let desc =
-            unlock_desc(&rbw::dirs::profile(), &requester(peer), purpose);
+        let requester = Requester::of(peer);
+        let mut desc =
+            unlock_desc(&rbw::dirs::profile(), &requester, purpose);
+        let phone_unlock =
+            rbw::config::Config::load_async().await?.phone_unlock;
+        // nobody is there to touch the sensor, and the dialog would keep
+        // the phone from being asked
+        let touch_id_file =
+            if phone_unlock && crate::process::is_remote(&requester.chain) {
+                None
+            } else {
+                touch_id_file().await?
+            };
 
-        if let Some(file) = touch_id_file().await? {
-            let _prompt = PROMPT.lock().await;
+        // one request on the phone at a time, too
+        let _prompt = if phone_unlock || touch_id_file.is_some() {
+            let guard = PROMPT.lock().await;
             // the dialog we waited behind may have unlocked it
             if !state.lock().await.needs_unlock() {
                 return Ok(());
             }
+            Some(guard)
+        } else {
+            None
+        };
+
+        if let Some(file) = touch_id_file {
             match touch_id_unlock(
                 file,
                 &desc,
@@ -443,6 +462,36 @@ async fn unlock_state(
             }
         }
 
+        let mut approval = None;
+        if phone_unlock {
+            match rbw::auth_request::AuthRequest::send(&email).await {
+                Ok(request) => {
+                    let hint = phone_hint(request.phrase());
+                    desc.push_str("\n\nOr ");
+                    desc.push_str(&hint);
+                    // for when the dialog is on a screen that the user is
+                    // not looking at. the unlock doesn't depend on it
+                    if let Some(sock) = sock {
+                        let message = format!(
+                            "rbw is locked: type the master password, or \
+                             {hint}"
+                        );
+                        let _ = sock
+                            .send(&rbw::protocol::Response::Notice {
+                                message,
+                            })
+                            .await;
+                    }
+                    approval = Some(Box::pin(phone_unlock_keys(
+                        request,
+                        &protected_private_key,
+                        &db.protected_org_keys,
+                    )));
+                }
+                Err(e) => log::warn!("failed to ask the phone: {e}"),
+            }
+        }
+
         let mut err_msg = None;
         for i in 1_u8..=3 {
             let err = if i > 1 {
@@ -452,16 +501,56 @@ async fn unlock_state(
             } else {
                 None
             };
-            let password = rbw::pinentry::getpin(
+            let answer = rbw::pinentry::getpin_unless(
                 &config_pinentry().await?,
                 "Master Password",
                 &desc,
                 err.as_deref(),
                 environment,
                 true,
+                // only done when the phone unlocked it: after anything else,
+                // the password still works
+                async {
+                    if let Some(pending) = approval.as_mut() {
+                        let res = pending.await;
+                        approval = None;
+                        match res {
+                            Ok(unlocked) => return unlocked,
+                            Err(e) => log::warn!(
+                                "failed to unlock with the phone: {e:#}"
+                            ),
+                        }
+                    }
+                    std::future::pending().await
+                },
             )
-            .await
-            .context("failed to read password from pinentry")?;
+            .await;
+            let answer = match (answer, approval.as_mut()) {
+                (Ok(answer), _) => answer,
+                // there may be no screen or terminal for the dialog
+                (Err(e), Some(pending))
+                    if !matches!(e, rbw::error::Error::PinentryCancelled) =>
+                {
+                    log::warn!("only the phone can unlock: {e:#}");
+                    rbw::pinentry::Answer::Other(
+                        pending
+                            .await
+                            .context("failed to unlock with the phone")?,
+                    )
+                }
+                (Err(e), _) => {
+                    return Err(e)
+                        .context("failed to read password from pinentry")
+                }
+            };
+            let password = match answer {
+                rbw::pinentry::Answer::Password(password) => password,
+                // like a fingerprint, this doesn't stand in for the master
+                // password of an entry with reprompt
+                rbw::pinentry::Answer::Other((keys, org_keys)) => {
+                    return unlock_success(state, keys, org_keys).await;
+                }
+            };
             match rbw::actions::unlock(
                 &email,
                 &password,
@@ -499,6 +588,34 @@ async fn unlock_state(
     }
 
     Ok(())
+}
+
+fn phone_hint(phrase: &str) -> String {
+    format!(
+        "approve the login request in the Bitwarden app on your phone, \
+         but only if it shows this phrase: {phrase}"
+    )
+}
+
+async fn phone_unlock_keys(
+    request: rbw::auth_request::AuthRequest,
+    protected_private_key: &str,
+    protected_org_keys: &std::collections::HashMap<String, String>,
+) -> anyhow::Result<(
+    rbw::locked::Keys,
+    std::collections::HashMap<String, rbw::locked::Keys>,
+)> {
+    let keys = request.key().await?;
+    // the server could answer with a key of its own and a vault that fits
+    crate::gate::check_key(&gate_index_file().await?, &keys)
+        .context("the key from the phone doesn't fit the vault")?;
+    let org_keys = rbw::actions::unlock_org_keys(
+        &keys,
+        protected_private_key,
+        protected_org_keys,
+    )
+    .context("the key from the phone doesn't fit the vault")?;
+    Ok((keys, org_keys))
 }
 
 async fn touch_id_unlock(
@@ -562,21 +679,21 @@ async fn store_touch_id(keys: &rbw::locked::Keys) {
 // client says
 fn unlock_desc(
     profile: &str,
-    requester: &str,
+    requester: &Requester,
     purpose: Option<&str>,
 ) -> String {
-    let mut desc = format!(
-        "Unlock the local database for '{profile}', asked for by {requester}"
-    );
-    desc.push_str(&requested(purpose));
+    let mut desc = format!("Unlock the vault '{profile}'");
+    if let Some(purpose) = purpose {
+        desc.push_str(" to ");
+        desc.push_str(&printable(purpose, 120));
+    }
+    desc.push_str("\n\nAsked for by: ");
+    desc.push_str(&requester.name);
+    if purpose.is_none() {
+        desc.push_str(", which gave no reason");
+    }
+    desc.push_str(&requester.started_by());
     desc
-}
-
-// what the client said it wants, for the end of a prompt
-fn requested(purpose: Option<&str>) -> String {
-    purpose.map_or_else(String::new, |purpose| {
-        format!("\n\nRequested: {}", printable(purpose, 120))
-    })
 }
 
 pub async fn unlock(
@@ -591,7 +708,7 @@ pub async fn unlock(
     if let (Some(peer), Some(purpose)) = (peer, purpose) {
         state.lock().await.gate.note_purpose(peer, purpose);
     }
-    unlock_state(state, environment, peer, purpose).await?;
+    unlock_state(state, environment, peer, purpose, Some(sock)).await?;
 
     respond_ack(sock).await?;
 
@@ -807,6 +924,7 @@ async fn needed_prompt(
         }
     }
 
+    let requester = Requester::of(peer);
     let what = match (&entry, name) {
         (Some(_), Some(name)) => {
             let plaintext = state
@@ -829,9 +947,13 @@ async fn needed_prompt(
         (None, _) => "something that is not in the synced vault".to_string(),
     };
     let reason = format!(
-        "release a secret of {what} to {}{}",
-        requester(peer),
-        requested(peer.and_then(|peer| state.gate.purpose(peer)))
+        "release a secret of {what} to {}{}{}",
+        requester.name,
+        peer.and_then(|peer| state.gate.purpose(peer)).map_or_else(
+            || "\n".to_string(),
+            |purpose| format!("\n\nRequested: {}", printable(purpose, 120)),
+        ),
+        requester.started_by()
     );
     Ok(Some(Prompt { entry, reason }))
 }
@@ -857,47 +979,47 @@ fn printable(s: &str, max: usize) -> String {
     out
 }
 
-fn requester(peer: Option<crate::sock::Peer>) -> String {
-    let Some(crate::sock::Peer { pid, .. }) = peer else {
-        return "the ssh agent".to_string();
-    };
-    exe_of(pid)
-        .as_deref()
-        .and_then(std::path::Path::file_name)
-        .map_or_else(
-            || format!("pid {pid}"),
-            |exe| {
-                format!(
-                    "{} (pid {pid})",
-                    printable(&exe.to_string_lossy(), 40)
-                )
-            },
-        )
+// the program that asked and those that started it, outermost first
+struct Requester {
+    name: String,
+    chain: Vec<String>,
 }
 
-#[cfg(target_os = "macos")]
-fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStringExt as _;
+impl Requester {
+    fn of(peer: Option<crate::sock::Peer>) -> Self {
+        let Some(crate::sock::Peer { pid, .. }) = peer else {
+            return Self {
+                name: "the ssh agent".to_string(),
+                chain: vec![],
+            };
+        };
+        let mut chain = crate::process::chain(pid);
+        let name = if chain.is_empty() {
+            format!("pid {pid}")
+        } else {
+            format!("{} (pid {pid})", printable(&chain.remove(0), 40))
+        };
+        chain.reverse();
+        Self { name, chain }
+    }
 
-    // PROC_PIDPATHINFO_MAXSIZE
-    let mut buf = vec![0_u8; 4096];
-    let size = u32::try_from(buf.len()).ok()?;
-    // safety: proc_pidpath writes at most size bytes to buf
-    let len = unsafe {
-        libc::proc_pidpath(
-            i32::try_from(pid).ok()?,
-            buf.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    let len = usize::try_from(len).ok().filter(|len| *len > 0)?;
-    buf.truncate(len);
-    Some(std::ffi::OsString::from_vec(buf).into())
-}
+    // for the end of a prompt
+    fn started_by(&self) -> String {
+        // the terminal or app and what is closest to the request say the
+        // most, so leave out the middle
+        const SHOWN: usize = 5;
 
-#[cfg(not(target_os = "macos"))]
-fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+        let mut names: Vec<_> =
+            self.chain.iter().map(|name| printable(name, 40)).collect();
+        names.dedup();
+        if names.len() > SHOWN {
+            names.splice(1..names.len() + 2 - SHOWN, ["...".to_string()]);
+        }
+        if names.is_empty() {
+            return String::new();
+        }
+        format!("\nStarted by: {}", names.join(" > "))
+    }
 }
 
 // the master password is the one answer that something else running as
@@ -1218,6 +1340,7 @@ pub async fn get_ssh_public_keys(
         &environment,
         peer,
         Some("list the ssh keys"),
+        None,
     )
     .await?;
 
@@ -1263,7 +1386,8 @@ pub async fn find_ssh_private_key(
         request_public_key
             .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
     );
-    unlock_state(state.clone(), &environment, peer, Some(&purpose)).await?;
+    unlock_state(state.clone(), &environment, peer, Some(&purpose), None)
+        .await?;
 
     let request_bytes = request_public_key.to_bytes();
 
@@ -1335,24 +1459,51 @@ mod test {
         assert_eq!(printable("abcd", 3), "abc...");
     }
 
+    fn requester(chain: &[&str]) -> Requester {
+        Requester {
+            name: "rbw (pid 1)".to_string(),
+            chain: chain.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
     #[test]
-    fn unlock_desc_shows_the_purpose_on_one_line() {
+    fn unlock_desc_says_what_for_and_who_asked() {
         assert_eq!(
-            unlock_desc("rbw", "rbw (pid 1)", None),
-            "Unlock the local database for 'rbw', asked for by rbw (pid 1)"
+            unlock_desc("rbw", &requester(&[]), None),
+            "Unlock the vault 'rbw'\n\n\
+             Asked for by: rbw (pid 1), which gave no reason"
         );
         assert_eq!(
-            unlock_desc("rbw", "rbw (pid 1)", Some("get \"a\nb\"")),
-            "Unlock the local database for 'rbw', asked for by rbw (pid 1)\
-             \n\nRequested: get \"ab\""
+            unlock_desc(
+                "rbw",
+                &requester(&["iTerm2", "zsh", "git\n"]),
+                Some("get \"a\nb\"")
+            ),
+            "Unlock the vault 'rbw' to get \"ab\"\n\n\
+             Asked for by: rbw (pid 1)\nStarted by: iTerm2 > zsh > git"
         );
+    }
+
+    #[test]
+    fn started_by_keeps_both_ends_of_a_long_chain() {
+        for (chain, expected) in [
+            (&["a", "b", "b", "c"][..], "a > b > c"),
+            (&["a", "b", "c", "d", "e"], "a > b > c > d > e"),
+            (&["a", "b", "c", "d", "e", "f"], "a > ... > d > e > f"),
+            (&["a", "b", "c", "d", "e", "f", "g"], "a > ... > e > f > g"),
+        ] {
+            assert_eq!(
+                requester(chain).started_by(),
+                format!("\nStarted by: {expected}")
+            );
+        }
     }
 
     #[test]
     fn touch_id_reason_continues_a_sentence() {
         assert_eq!(
-            touch_id_reason(&unlock_desc("rbw", "rbw (pid 1)", None)),
-            "unlock the local database for 'rbw', asked for by rbw (pid 1)"
+            touch_id_reason("Unlock the vault 'rbw'"),
+            "unlock the vault 'rbw'"
         );
     }
 

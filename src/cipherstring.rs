@@ -210,13 +210,28 @@ impl CipherString {
         &self,
         private_key: &crate::locked::PrivateKey,
     ) -> Result<crate::locked::Vec> {
-        if let Self::Asymmetric { ciphertext } = self {
+        if matches!(self, Self::Asymmetric { .. }) {
             let privkey_data = private_key.private_key();
             let privkey_data =
                 pkcs7_unpad(privkey_data).ok_or(Error::Padding)?;
             let pkey = rsa::RsaPrivateKey::from_pkcs8_der(privkey_data)
                 .map_err(|source| Error::RsaPkcs8 { source })?;
-            let mut bytes = pkey
+            self.decrypt_locked_rsa(&pkey)
+        } else {
+            Err(Error::InvalidCipherString {
+                reason:
+                    "found a symmetric cipherstring, expecting asymmetric"
+                        .to_string(),
+            })
+        }
+    }
+
+    pub fn decrypt_locked_rsa(
+        &self,
+        private_key: &rsa::RsaPrivateKey,
+    ) -> Result<crate::locked::Vec> {
+        if let Self::Asymmetric { ciphertext } = self {
+            let mut bytes = private_key
                 .decrypt(rsa::Oaep::new::<sha1::Sha1>(), ciphertext)
                 .map_err(|source| Error::Rsa { source })?;
 
