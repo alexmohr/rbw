@@ -98,6 +98,9 @@ configuration options:
   executable to use. Defaults to `pinentry`.
 * `touch_id`: Set to `true` to unlock with Touch ID instead of the master
   password. Only on macOS. Defaults to `false`. See "Touch ID" below.
+* `phone_unlock`: Set to `true` to also be able to unlock with an approval in
+  the Bitwarden app on your phone. Defaults to `false`. See "Unlocking with
+  your phone" below.
 
 ### Touch ID
 
@@ -119,6 +122,35 @@ still ask for the master password, also right after unlocking with Touch ID.
 The enclave key is not tied to `rbw-agent`: something running as you can read
 the stored file and show a Touch ID dialog of its own, and if you approve that,
 it has the vault key. Look at what the dialog says before you touch the sensor.
+
+### Unlocking with your phone
+
+`rbw config set phone_unlock true` lets you unlock the agent from another
+device where you are logged in to Bitwarden, such as your phone, for when you
+are not at the computer. It uses what the official clients call "log in with
+device", so there is nothing to install, but the app has to be allowed to
+notify you. It works with the official server and with servers that support
+this feature, and only after `rbw login`.
+
+Whenever the agent asks for the master password to unlock, it also sends a
+request to your devices. Whichever you answer first counts. The app shows a
+fingerprint phrase; approve the request only if `rbw` shows the same one, in
+the password dialog and in the terminal. A different phrase means that the
+request is not from this agent, or that something between it and your phone
+replaced it, and approving it would give away your vault key.
+
+The app can't show what the request is for, only the kind of device, its
+address and the time. That is in the password dialog. If you didn't just start
+something that needs your vault, deny the request. Requests that you don't
+answer expire after 15 minutes.
+
+With `touch_id` turned on too, the agent asks for a fingerprint first, and asks
+the phone once you cancel that dialog or it can't be used. In an ssh session it
+skips Touch ID. It can't tell that you are away inside of `tmux` or `screen`:
+the Touch ID dialog comes first there.
+
+Like a fingerprint, an approval only unlocks the agent: entries with master
+password reprompt still ask for the master password.
 
 ### Master password reprompt
 
@@ -160,8 +192,8 @@ What this does not protect against: something running as you can replace the
 `rbw-agent` binary, the `pinentry` program or the agent's socket, or show a
 prompt of its own. It can also read the access token from the cache directory
 and use it to change what is stored on the server, including turning off
-master password reprompt for an entry. The process name in the prompt is a
-hint, not a proof, and so is the text after "Requested" when unlocking: it is
+master password reprompt for an entry. The process names in the prompt are
+hints, not a proof, and so is what the prompt says the request is for: it is
 what the program says it wants.
 
 ### Pinning settings
@@ -204,11 +236,19 @@ nothing, and similarly for `rbw unlock`. If necessary, you can explicitly log
 out by running `rbw purge`, and you can explicitly lock the database by running
 `rbw lock` or `rbw stop-agent`.
 
-When a command has to unlock the database, the prompt says what it was asked to
-do, such as `Requested: get "example.com"`, and so do the prompts for the
-secrets that the same command reads afterwards. A plain `rbw unlock` has
-nothing to show there, so scripts should call the command they need directly
-instead of running `rbw unlock` first.
+When a command has to unlock the database, the prompt says what for and where
+the request comes from:
+
+```
+Unlock the vault 'rbw' to get "example.com"
+
+Asked for by: rbw (pid 4242)
+Started by: iTerm2 > zsh > deploy.sh (bash)
+```
+
+The prompts for the secrets that the same command reads afterwards say the
+same. A plain `rbw unlock` can't say what it is for, so scripts should call the
+command they need directly instead of running `rbw unlock` first.
 
 `rbw help` can be used to get more information about the available
 functionality.

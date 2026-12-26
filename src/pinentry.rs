@@ -12,6 +12,37 @@ pub async fn getpin(
     environment: &crate::protocol::Environment,
     grab: bool,
 ) -> Result<crate::locked::Password> {
+    match getpin_unless(
+        pinentry,
+        prompt,
+        desc,
+        err,
+        environment,
+        grab,
+        std::future::pending::<std::convert::Infallible>(),
+    )
+    .await?
+    {
+        Answer::Password(password) => Ok(password),
+        Answer::Other(never) => match never {},
+    }
+}
+
+pub enum Answer<T> {
+    Password(crate::locked::Password),
+    Other(T),
+}
+
+/// Like `getpin`, but takes the dialog away again when `other` is done first.
+pub async fn getpin_unless<T>(
+    pinentry: &str,
+    prompt: &str,
+    desc: &str,
+    err: Option<&str>,
+    environment: &crate::protocol::Environment,
+    grab: bool,
+    other: impl std::future::Future<Output = T> + Send,
+) -> Result<Answer<T>> {
     let mut opts = tokio::process::Command::new(pinentry);
     opts.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
@@ -42,6 +73,7 @@ pub async fn getpin(
     }
     opts.envs(env_vars);
 
+    let terminal = environment.tty().and_then(Terminal::save);
     let mut child = opts.spawn().map_err(|source| Error::Spawn { source })?;
     // unwrap is safe because we specified stdin as piped in the command opts
     // above
@@ -81,12 +113,17 @@ pub async fn getpin(
     buf.zero();
     // unwrap is safe because we specified stdout as piped in the command opts
     // above
-    let len = read_password(
-        ncommands,
-        buf.data_mut(),
-        child.stdout.as_mut().unwrap(),
-    )
-    .await?;
+    let mut stdout = child.stdout.take().unwrap();
+    let len = tokio::select! {
+        len = read_password(ncommands, buf.data_mut(), &mut stdout) => len?,
+        other = other => {
+            stop(&mut child).await;
+            if let Some(terminal) = terminal {
+                terminal.restore();
+            }
+            return Ok(Answer::Other(other));
+        }
+    };
     buf.truncate(len);
 
     child
@@ -94,7 +131,55 @@ pub async fn getpin(
         .await
         .map_err(|source| Error::PinentryWait { source })?;
 
-    Ok(crate::locked::Password::new(buf))
+    Ok(Answer::Password(crate::locked::Password::new(buf)))
+}
+
+// pinentry-tty turns off echo and leaves it like that when it is stopped
+struct Terminal {
+    tty: std::fs::File,
+    settings: rustix::termios::Termios,
+}
+
+impl Terminal {
+    fn save(tty: &std::ffi::OsStr) -> Option<Self> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(tty)
+            .ok()?;
+        let settings = rustix::termios::tcgetattr(&tty).ok()?;
+        Some(Self { tty, settings })
+    }
+
+    fn restore(&self) {
+        let _ = rustix::termios::tcsetattr(
+            &self.tty,
+            rustix::termios::OptionalActions::Now,
+            &self.settings,
+        );
+    }
+}
+
+// politely first, and waiting for it: a pinentry on a terminal has to restore
+// it before anything else is printed there
+async fn stop(child: &mut tokio::process::Child) {
+    if let Some(pid) = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ =
+            rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
+    if tokio::time::timeout(std::time::Duration::from_secs(1), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
 }
 
 // pinentry decodes percent escapes, and a raw newline would start another

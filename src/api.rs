@@ -386,6 +386,26 @@ struct SendEmailLoginReq {
     sso_email_2fa_session_token: String,
 }
 
+#[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct AuthRequestReq {
+    email: String,
+    public_key: String,
+    device_identifier: String,
+    access_code: String,
+    #[serde(rename = "type")]
+    ty: u32,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct AuthRequestRes {
+    id: String,
+    // both missing until the request is answered
+    request_approved: Option<bool>,
+    key: Option<String>,
+}
+
 #[derive(serde::Deserialize, Debug)]
 struct SyncRes {
     #[serde(rename = "Ciphers", alias = "ciphers")]
@@ -832,6 +852,12 @@ const BITWARDEN_CLIENT: &str = "cli";
 
 // DeviceType.LinuxDesktop, as per Bitwarden API device types.
 const DEVICE_TYPE: u8 = 8;
+const AUTH_REQUEST_SEND_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+const AUTH_REQUEST_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(3);
+const AUTH_REQUEST_POLL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
 
 #[derive(Debug)]
 pub struct Client {
@@ -1108,6 +1134,95 @@ impl Client {
             let code = res.status().as_u16();
             log::warn!("{code}: {:?}", res.text().await);
             Err(Error::RequestFailed { status: code })
+        }
+    }
+
+    /// Returns the id of the request.
+    pub async fn send_auth_request(
+        &self,
+        email: &str,
+        device_id: &str,
+        public_key: &str,
+        access_code: &str,
+    ) -> Result<String> {
+        let req = AuthRequestReq {
+            email: email.to_string(),
+            public_key: public_key.to_string(),
+            device_identifier: device_id.to_string(),
+            access_code: access_code.to_string(),
+            // AuthenticateAndUnlock, the one that the official clients use
+            ty: 0,
+        };
+        let client = self.reqwest_client().await?;
+        let res = client
+            .post(self.api_url("/auth-requests/"))
+            .header("Device-Identifier", device_id)
+            // the user can't type the password before this is done
+            .timeout(AUTH_REQUEST_SEND_TIMEOUT)
+            .json(&req)
+            .send()
+            .await
+            .map_err(|source| Error::Reqwest { source })?;
+        if !res.status().is_success() {
+            let code = res.status().as_u16();
+            log::warn!("{code}: {:?}", res.text().await);
+            return Err(Error::RequestFailed { status: code });
+        }
+        let res: AuthRequestRes = res.json_with_path().await?;
+        Ok(res.id)
+    }
+
+    /// Returns the encrypted vault key once the request is approved. Doesn't
+    /// give up on its own as long as the request is open.
+    pub async fn wait_for_auth_request(
+        &self,
+        id: &str,
+        access_code: &str,
+    ) -> Result<String> {
+        let client = self.reqwest_client().await?;
+        let url = self.api_url(&format!(
+            "/auth-requests/{}/response?code={}",
+            urlencoding::encode(id),
+            urlencoding::encode(access_code)
+        ));
+        loop {
+            tokio::time::sleep(AUTH_REQUEST_POLL_INTERVAL).await;
+            let res = match client
+                .get(&url)
+                .timeout(AUTH_REQUEST_POLL_TIMEOUT)
+                .send()
+                .await
+            {
+                Ok(res) => res,
+                // the network may come back. without the url, which has the
+                // access code
+                Err(e) => {
+                    log::debug!("{}", e.without_url());
+                    continue;
+                }
+            };
+            let status = res.status();
+            if status.is_server_error()
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                continue;
+            }
+            // vaultwarden deletes a request that is denied
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(Error::AuthRequestDenied);
+            }
+            if !status.is_success() {
+                return Err(Error::RequestFailed {
+                    status: status.as_u16(),
+                });
+            }
+            let res: AuthRequestRes = res.json_with_path().await?;
+            match (res.request_approved, res.key) {
+                (Some(true), Some(key)) => return Ok(key),
+                (Some(true), None) => return Err(Error::AuthRequestKey),
+                (Some(false), _) => return Err(Error::AuthRequestDenied),
+                (None, _) => {}
+            }
         }
     }
 

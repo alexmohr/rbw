@@ -6,9 +6,14 @@ mod daemon;
 mod debugger;
 mod gate;
 mod notifications;
+#[cfg(test)]
+mod phone_test;
+mod process;
 mod sock;
 mod ssh_agent;
 mod state;
+#[cfg(test)]
+mod test_home;
 mod timeout;
 mod touch_id;
 

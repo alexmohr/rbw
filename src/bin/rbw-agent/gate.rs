@@ -332,6 +332,17 @@ fn load(
     ))
 }
 
+// fails unless the record of the vault was made with this key. unlike the
+// vault itself, the record never comes from the server
+pub fn check_key(
+    file: &std::path::Path,
+    keys: &rbw::locked::Keys,
+) -> anyhow::Result<()> {
+    load(file, keys)?
+        .map(|_| ())
+        .context("the agent has no trusted record of the vault")
+}
+
 fn save(
     file: &std::path::Path,
     keys: &rbw::locked::Keys,
@@ -712,6 +723,8 @@ mod test {
 
         // another key, or an edited file, is refused
         assert!(Gate::default().ensure(&keys(2), &file).is_err());
+        assert!(check_key(&file, &keys(2)).is_err());
+        check_key(&file, &keys(1)).unwrap();
         let mut stored: Stored =
             serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         stored.payload = stored.payload.replace("Secret", "Silent");

@@ -2,22 +2,23 @@ use std::io::{BufRead as _, Write as _};
 
 use anyhow::Context as _;
 
-pub struct Sock(std::os::unix::net::UnixStream);
+// one reader for all messages: it can read ahead into the next one
+pub struct Sock(std::io::BufReader<std::os::unix::net::UnixStream>);
 
 impl Sock {
     // not returning anyhow::Result here because we want to be able to handle
     // specific kinds of std::io::Results differently
     pub fn connect() -> std::io::Result<Self> {
-        Ok(Self(std::os::unix::net::UnixStream::connect(
-            rbw::dirs::socket_file(),
-        )?))
+        Ok(Self(std::io::BufReader::new(
+            std::os::unix::net::UnixStream::connect(rbw::dirs::socket_file())?,
+        )))
     }
 
     pub fn send(
         &mut self,
         msg: &rbw::protocol::Request,
     ) -> anyhow::Result<()> {
-        let Self(sock) = self;
+        let sock = self.0.get_mut();
         sock.write_all(
             serde_json::to_string(msg)
                 .context("failed to serialize message to agent")?
@@ -30,12 +31,19 @@ impl Sock {
     }
 
     pub fn recv(&mut self) -> anyhow::Result<rbw::protocol::Response> {
-        let Self(sock) = self;
-        let mut buf = std::io::BufReader::new(sock);
-        let mut line = String::new();
-        buf.read_line(&mut line)
-            .context("failed to read message from agent")?;
-        serde_json::from_str(&line)
-            .context("failed to parse message from agent")
+        loop {
+            let mut line = String::new();
+            self.0
+                .read_line(&mut line)
+                .context("failed to read message from agent")?;
+            match serde_json::from_str(&line)
+                .context("failed to parse message from agent")?
+            {
+                rbw::protocol::Response::Notice { message } => {
+                    eprintln!("{message}");
+                }
+                res => return Ok(res),
+            }
+        }
     }
 }

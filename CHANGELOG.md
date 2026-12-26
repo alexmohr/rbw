@@ -13,6 +13,9 @@
   input.
 * `rbw config set touch_id true` lets Touch ID unlock the agent on macOS. See
   "Touch ID" in the README.
+* `rbw config set phone_unlock true` lets an approval in the Bitwarden app on
+  another device unlock the agent. See "Unlocking with your phone" in the
+  README.
 
 ## Changed
 
@@ -24,8 +27,9 @@
 * The ssh agent signs without asking while `rbw-agent` is unlocked, also with
   keys of entries that have master password reprompt. Reading such a key
   still asks.
-* The prompt for the master password says which program caused it and, when
-  unlocking, what was requested, such as the name of the entry.
+* The prompts for the master password and for Touch ID say what was requested,
+  such as the name of the entry, which program asked, and which programs
+  started that one, such as a script, an editor or a terminal.
 * `rbw remove` moves the entry to the trash instead of deleting it for good.
 * `rbw edit` refuses empty input from something other than a terminal, which
   used to erase the password and the notes.

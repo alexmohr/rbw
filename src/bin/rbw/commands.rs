@@ -1279,6 +1279,11 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
             }
             config.touch_id = touch_id;
         }
+        "phone_unlock" => {
+            config.phone_unlock = value
+                .parse()
+                .context("failed to parse value for phone_unlock")?;
+        }
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -1312,6 +1317,7 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         }
         "pinentry" => config.pinentry = rbw::config::default_pinentry(),
         "touch_id" => config.touch_id = false,
+        "phone_unlock" => config.phone_unlock = false,
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;

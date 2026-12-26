@@ -154,7 +154,6 @@ mod test {
     use std::os::unix::fs::PermissionsExt as _;
 
     const EMAIL: &str = "test@example.com";
-    const CHILD: &str = "RBW_TEST_SSH_AGENT";
 
     fn keys() -> rbw::locked::Keys {
         let mut key = rbw::locked::Vec::new();
@@ -171,39 +170,12 @@ mod test {
         .to_string()
     }
 
-    // The agent finds its files through the environment, which is shared by
-    // all tests, so this runs in a process of its own with an empty home.
     #[test]
     fn openssh_signs_without_a_prompt_while_unlocked() {
-        if let Some(dir) = std::env::var_os(CHILD) {
-            sign_in(std::path::Path::new(&dir));
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(
-            std::env::current_exe().unwrap(),
-        )
-        .args([
-            "--exact",
-            "--nocapture",
+        crate::test_home::run(
             "ssh_agent::test::openssh_signs_without_a_prompt_while_unlocked",
-        ])
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("HOME", dir.path())
-        .env("TMPDIR", dir.path())
-        .env("XDG_RUNTIME_DIR", dir.path())
-        .env("RBW_PROFILE", "t")
-        .env(CHILD, dir.path())
-        .output()
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            sign_in,
         );
-        assert!(dir.path().join("done").exists());
     }
 
     #[tokio::main]
@@ -358,8 +330,6 @@ mod test {
         assert!(!sign().await.unwrap().status.success());
         assert!(!signature.exists());
         assert!(asked() > 1);
-
-        std::fs::write(dir.join("done"), "").unwrap();
     }
 
     fn run(command: &mut std::process::Command) {
