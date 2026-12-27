@@ -24,6 +24,10 @@
   Changing it needs the master password too.
 * Builds with `RBW_AGENT_PATH` set always start the agent at that path and
   ignore `RBW_AGENT` and `PATH`. See "Fixed path of the agent" in the README.
+* Releases have archives for Linux on x86_64 and macOS on Apple silicon, to be
+  installed where only root can write, with build provenance attestations. The
+  macOS one includes a `pinentry-mac` that loads only libraries of the system.
+  See "Release archives of this fork" in the README.
 
 ## Changed
 
