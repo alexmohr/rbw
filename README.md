@@ -69,6 +69,96 @@ With a working Rust installation, `rbw` can be installed via `cargo install
 [`pinentry`](https://www.gnupg.org/related_software/pinentry/index.en.html)
 program is installed (to display password prompts).
 
+### Release archives of this fork
+
+The [releases of this fork](https://github.com/alexmohr/rbw/releases) are
+meant to be installed where only root can write, so that something running as
+you can't replace the programs that see the master password. Their `rbw` only
+starts `/usr/local/bin/rbw-agent` (see "Fixed path of the agent" below).
+
+| Archive                                           | For                     |
+|---------------------------------------------------|-------------------------|
+| `rbw-<version>-x86_64-unknown-linux-musl.tar.gz`  | Linux on x86_64, static |
+| `rbw-<version>-aarch64-apple-darwin.tar.gz`       | macOS on Apple silicon  |
+
+Each has a directory of the same name with `bin/rbw` and `bin/rbw-agent`. The
+macOS one also has `libexec/rbw/pinentry-mac.app`, which loads only libraries
+of the system, and the licenses of what it is built from. The macOS programs
+are signed ad hoc with the hardened runtime, not by an Apple developer. They
+are cross compiled on an Intel machine and not run before they are released.
+
+#### Verify
+
+Download the archive with the [GitHub CLI](https://cli.github.com/), copy it
+into a directory that only root can write to, and check the copy, so that it
+can't be swapped after the check:
+
+```sh
+tag=1.16.0  # the release you want
+name=rbw-1.16.0-aarch64-apple-darwin  # the archive, without .tar.gz
+gh release download "$tag" -R alexmohr/rbw -p "$name.tar.gz"
+dir=$(sudo mktemp -d /tmp/rbw.XXXXXX)
+sudo cp "$name.tar.gz" "$dir/"
+sudo chmod 755 "$dir"
+sudo chmod 644 "$dir/$name.tar.gz"
+gh attestation verify "$dir/$name.tar.gz" -R alexmohr/rbw \
+    --signer-workflow alexmohr/rbw/.github/workflows/release.yaml \
+    --source-ref "refs/tags/$tag"
+```
+
+Continue only if this succeeds. It shows that the release workflow of this
+repository built the archive from that tag. `SHA256SUMS` in the release only
+helps to notice a broken download. The check runs as you, so something that
+already controls your account can fake its result.
+
+#### Install
+
+`/usr/local`, `/usr/local/bin` and, if it exists, `/usr/local/libexec` have to
+belong to root and not be writable by others. Some installations of Homebrew
+change that:
+
+```sh
+ls -ld /usr/local /usr/local/bin /usr/local/libexec
+```
+
+Then, in the same shell as above:
+
+```sh
+sudo tar -xzf "$dir/$name.tar.gz" --no-same-owner -C "$dir"
+sudo mkdir -p /usr/local/bin
+sudo install -m 755 "$dir/$name/bin/rbw" "$dir/$name/bin/rbw-agent" \
+    /usr/local/bin/
+```
+
+On macOS, also install `pinentry-mac`:
+
+```sh
+sudo mkdir -p /usr/local/libexec/rbw
+sudo rm -rf /usr/local/libexec/rbw/pinentry-mac.app
+sudo cp -R "$dir/$name/libexec/rbw/pinentry-mac.app" /usr/local/libexec/rbw/
+sudo chmod -R u=rwX,go=rX /usr/local/libexec/rbw
+```
+
+Pin `pinentry` in `/etc/rbw/policy.json`, or `rbw config` can still point the
+agent at another program. On Linux, use the `pinentry` of your distribution,
+such as `/usr/bin/pinentry`. This replaces an existing policy file:
+
+```sh
+sudo mkdir -p /etc/rbw
+sudo tee /etc/rbw/policy.json <<'JSON'
+{
+  "pinentry": "/usr/local/libexec/rbw/pinentry-mac.app/Contents/MacOS/pinentry-mac"
+}
+JSON
+sudo chmod 755 /etc/rbw
+sudo chmod 644 /etc/rbw/policy.json
+sudo rm -rf "$dir"
+rbw stop-agent
+```
+
+Remove other installations of `rbw`, such as the one of Homebrew or in
+`~/.cargo/bin`, and check that `command -v rbw` says `/usr/local/bin/rbw`.
+
 ## Configuration
 
 Configuration options are set using the `rbw config` command. Available
@@ -214,7 +304,7 @@ work. The file is optional, and so are all keys:
 ```json
 {
   "base_url": "https://vault.example.com",
-  "pinentry": "/opt/homebrew/bin/pinentry-mac"
+  "pinentry": "/usr/local/libexec/rbw/pinentry-mac.app/Contents/MacOS/pinentry-mac"
 }
 ```
 
