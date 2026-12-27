@@ -138,6 +138,30 @@ pub fn clipboard_store(text: &str) -> anyhow::Result<()> {
     })
 }
 
+pub fn set_ssh_keys(
+    list: rbw::protocol::SshList,
+    keys: Option<Vec<String>>,
+) -> anyhow::Result<()> {
+    simple_action(rbw::protocol::Action::SetSshKeys { list, keys })
+}
+
+pub fn ssh_limits() -> anyhow::Result<rbw::protocol::SshLimits> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::GetSshLimits,
+    ))?;
+
+    let res = sock.recv()?;
+    match res {
+        rbw::protocol::Response::SshLimits { limits } => Ok(limits),
+        rbw::protocol::Response::Error { error } => {
+            Err(anyhow::anyhow!("failed to get the ssh limits: {error}"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
 pub fn version() -> anyhow::Result<u32> {
     let mut sock = connect()?;
     sock.send(&rbw::protocol::Request::new(

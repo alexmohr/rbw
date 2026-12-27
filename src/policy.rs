@@ -20,8 +20,6 @@ pub struct Policy {
     pub ui_url: Option<String>,
     pub notifications_url: Option<String>,
     pub pinentry: Option<String>,
-    pub ssh_keys: Option<Vec<String>>,
-    pub ssh_confirm_keys: Option<Vec<String>>,
 }
 
 impl Policy {

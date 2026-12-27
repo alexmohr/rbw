@@ -98,6 +98,10 @@ pub struct Index {
     names: std::collections::BTreeMap<String, Name>,
     // entries with master password reprompt enabled
     reprompt: std::collections::BTreeSet<String>,
+    // set by the user, not from a sync. here because nothing else running as
+    // the user can change this record
+    #[serde(default)]
+    ssh_limits: rbw::protocol::SshLimits,
 }
 
 fn digest(cipherstring: &str) -> Option<String> {
@@ -433,13 +437,16 @@ impl Gate {
                     Ok(None) => {
                         return Err(anyhow::anyhow!(
                         "the agent has no trusted record of the vault. run \
-                         `rbw purge` and `rbw login` to create one"
+                         `rbw purge` and `rbw login` to create one, and set \
+                         ssh_keys and ssh_confirm_keys again if you use them"
                     ))
                     }
                     Err(e) => return Err(e.context(
                         "the agent's record of the vault can't be trusted. \
                          if you didn't expect this, something changed it; \
-                         run `rbw purge` and `rbw login` to start over",
+                         run `rbw purge` and `rbw login` to start over, and \
+                         set ssh_keys and ssh_confirm_keys again if you use \
+                         them",
                     )),
                 };
             self.index = Some(index);
@@ -453,6 +460,25 @@ impl Gate {
             }
         }
         Ok(index)
+    }
+
+    // None before the first unlock: only the vault key shows that the
+    // record is genuine
+    pub fn ssh_limits(&self) -> Option<&rbw::protocol::SshLimits> {
+        self.index.as_ref().map(|index| &index.ssh_limits)
+    }
+
+    pub fn set_ssh_limits(
+        &mut self,
+        keys: &rbw::locked::Keys,
+        file: &std::path::Path,
+        limits: rbw::protocol::SshLimits,
+    ) -> anyhow::Result<()> {
+        let mut index = self.ensure(keys, file)?.clone();
+        index.ssh_limits = limits;
+        save(file, keys, &index)?;
+        self.index = Some(index);
+        Ok(())
     }
 
     // Some(true) or Some(false) when the user just answered for this entry

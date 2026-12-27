@@ -216,9 +216,8 @@ work. The file is optional, and so are all keys:
 }
 ```
 
-The keys are `base_url`, `identity_url`, `ui_url`, `notifications_url`,
-`pinentry`, `ssh_keys` and `ssh_confirm_keys`. The last two are lists of
-strings. When set, they replace the values from `rbw config`.
+The keys are `base_url`, `identity_url`, `ui_url`, `notifications_url` and
+`pinentry`. When set, they replace the values from `rbw config`.
 
 ### Profiles
 
@@ -321,11 +320,7 @@ rbw config set ssh_keys "$(rbw get --field=fingerprint laptop)"
 
 The agent then neither lists the other keys nor signs with them. Separate
 several fingerprints with commas. An empty value allows no key, and `rbw config
-unset ssh_keys` allows every key again. A fingerprint that is not in the vault
-is logged when a program lists the keys. Anything running as you can change
-this setting, unless it is pinned: see "Pinning settings" above. It also only
-limits the ssh agent: `rbw get` can still read the private keys, which is what
-master password reprompt is for.
+unset ssh_keys` allows every key again.
 
 For a key that opens something important, the agent can ask you before every
 signature:
@@ -338,10 +333,21 @@ It asks for a fingerprint if `touch_id` is set up, and otherwise, or if you
 cancel that, for the master password. The prompt names the key, the program
 that asked and the user you log in as, but not the machine. Unlocking the agent
 for a signature also confirms that signature, except from the phone. If
-`ssh_keys` is set too, the key has to be in both. As with `ssh_keys`, pin the
-setting and turn on master password reprompt for the entry, or something
-running as you can get around it. A fingerprint that is not in the vault is
-logged here too: until you correct it, the key you meant signs without asking.
+`ssh_keys` is set too, the key has to be in both.
+
+Changing either list needs the master password, and the prompt shows the new
+list. The keys have to be in the vault. The lists are not in the config file:
+the agent keeps them in its authenticated record of the vault (see "Master
+password reprompt" above), and refuses to unlock if something else changed it.
+If you have to start a new record with `rbw purge` and `rbw login`, set them
+again. They are only for this computer, and `rbw config show` shows them while
+the agent is unlocked.
+
+What this does not protect against: something running as you can put back an
+older copy of the record, which counts once the agent is started again, or
+replace the programs, as described there. The lists also only limit the ssh
+agent: `rbw get` can still read the private keys, so turn on master password
+reprompt for those entries.
 
 To only choose which key `ssh` offers, save its public key and name it in
 `~/.ssh/config`:

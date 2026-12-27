@@ -843,7 +843,7 @@ pub async fn decrypt_cipher(
             needed_prompt(&state, &index_file, peer, &cipherstring, usage)
                 .await?
         {
-            let res = authenticate(environment, &prompt).await;
+            let res = authenticate(&state, environment, &prompt).await;
             if let (Some(entry), Some(peer)) = (&prompt.entry, peer) {
                 state.lock().await.gate.remember(entry, peer, res.is_ok());
             }
@@ -1030,10 +1030,12 @@ impl Requester {
 // the master password is the one answer that something else running as
 // the user can't give
 async fn authenticate(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
     prompt: &Prompt,
 ) -> anyhow::Result<()> {
     master_password_reprompt(
+        state,
         environment,
         &format!("Type the master password to {}", prompt.reason),
     )
@@ -1064,6 +1066,7 @@ async fn confirm_signature(
         }
     }
     master_password_reprompt(
+        state,
         environment,
         &format!("Type the master password to {reason}"),
     )
@@ -1088,16 +1091,26 @@ async fn touch_id_confirm(
     };
     // the user can write to the file, and an enclave key that needs no
     // fingerprint is easy to make. only the real file has the vault key
-    let state = state.lock().await;
-    if !state.priv_key.as_ref().is_some_and(|ours| {
-        ours.enc_key() == keys.enc_key() && ours.mac_key() == keys.mac_key()
-    }) {
-        return Err(anyhow::anyhow!("the stored key is not the vault key"));
-    }
+    check_vault_key(state, &keys).await?;
     Ok(true)
 }
 
+async fn check_vault_key(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    keys: &rbw::locked::Keys,
+) -> anyhow::Result<()> {
+    let state = state.lock().await;
+    let Some(ours) = state.priv_key.as_ref() else {
+        return Err(anyhow::anyhow!("agent is locked"));
+    };
+    if ours.enc_key() != keys.enc_key() || ours.mac_key() != keys.mac_key() {
+        return Err(anyhow::anyhow!("this did not give the vault key"));
+    }
+    Ok(())
+}
+
 async fn master_password_reprompt(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
     desc: &str,
 ) -> anyhow::Result<()> {
@@ -1154,9 +1167,9 @@ async fn master_password_reprompt(
             &protected_private_key,
             &db.protected_org_keys,
         ) {
-            Ok(_) => {
-                break;
-            }
+            // the user can write to the local copy of the vault, where a
+            // different password could be made to work
+            Ok((keys, _)) => return check_vault_key(state, &keys).await,
             Err(rbw::error::Error::IncorrectPassword { message }) => {
                 if i == 3 {
                     return Err(rbw::error::Error::IncorrectPassword {
@@ -1397,12 +1410,13 @@ pub async fn get_ssh_public_keys(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     peer: Option<crate::sock::Peer>,
 ) -> anyhow::Result<Vec<ssh_agent_lib::ssh_key::PublicKey>> {
-    let config = rbw::config::Config::load_async().await?;
-    if config.ssh_keys.as_ref().is_some_and(Vec::is_empty) {
-        return Ok(vec![]);
-    }
     let environment = {
         let state = state.lock().await;
+        if state.gate.ssh_limits().is_some_and(|limits| {
+            limits.ssh_keys.as_ref().is_some_and(Vec::is_empty)
+        }) {
+            return Ok(vec![]);
+        }
         state.set_timeout();
         state.last_environment().clone()
     };
@@ -1415,48 +1429,210 @@ pub async fn get_ssh_public_keys(
     )
     .await?;
 
-    let db = load_db().await?;
-    let mut pubkeys = Vec::new();
-
-    for entry in db.entries {
-        if let rbw::db::EntryData::SshKey {
-            public_key: Some(encrypted),
-            ..
-        } = &entry.data
-        {
-            let plaintext = decrypt_cipher(
-                state.clone(),
-                &environment,
-                peer,
-                encrypted,
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-                crate::gate::Use::Release,
-            )
-            .await?;
-
-            pubkeys.push(
-                plaintext.parse::<ssh_agent_lib::ssh_key::PublicKey>()?,
-            );
-        }
-    }
-
-    let in_vault: Vec<_> = pubkeys.iter().map(ssh_fingerprint).collect();
-    for (setting, keys) in [
-        ("ssh_keys", &config.ssh_keys),
-        ("ssh_confirm_keys", &config.ssh_confirm_keys),
+    let limits = ssh_limits(&state).await?;
+    let mut keys = vault_ssh_keys(&state, &environment, peer).await?;
+    for (setting, listed) in [
+        ("ssh_keys", &limits.ssh_keys),
+        ("ssh_confirm_keys", &limits.ssh_confirm_keys),
     ] {
-        for key in keys.iter().flatten() {
-            if !in_vault.contains(key) {
+        for fingerprint in listed.iter().flatten() {
+            if !keys.iter().any(|key| key.fingerprint == *fingerprint) {
                 log::warn!(
-                    "no ssh key in the vault matches {key} in {setting}"
+                    "no ssh key in the vault matches {fingerprint} in \
+                     {setting}"
                 );
             }
         }
     }
-    pubkeys.retain(|key| config.allows_ssh_key(&ssh_fingerprint(key)));
+    keys.retain(|key| limits.allows(&key.fingerprint));
 
-    Ok(pubkeys)
+    Ok(keys.into_iter().map(|key| key.public).collect())
+}
+
+struct VaultSshKey {
+    name: String,
+    fingerprint: String,
+    public: ssh_agent_lib::ssh_key::PublicKey,
+}
+
+async fn vault_ssh_keys(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    peer: Option<crate::sock::Peer>,
+) -> anyhow::Result<Vec<VaultSshKey>> {
+    let db = load_db().await?;
+    let mut keys = Vec::new();
+    for entry in db.entries {
+        let rbw::db::EntryData::SshKey {
+            public_key: Some(public_key),
+            ..
+        } = &entry.data
+        else {
+            continue;
+        };
+        let mut plaintexts = Vec::new();
+        for encrypted in [&entry.name, public_key] {
+            plaintexts.push(
+                decrypt_cipher(
+                    state.clone(),
+                    environment,
+                    peer,
+                    encrypted,
+                    entry.key.as_deref(),
+                    entry.org_id.as_deref(),
+                    crate::gate::Use::Release,
+                )
+                .await?,
+            );
+        }
+        let public =
+            plaintexts[1].parse::<ssh_agent_lib::ssh_key::PublicKey>()?;
+        keys.push(VaultSshKey {
+            name: plaintexts.swap_remove(0),
+            fingerprint: ssh_fingerprint(&public),
+            public,
+        });
+    }
+    Ok(keys)
+}
+
+// only while unlocked, see Gate::ssh_limits
+async fn ssh_limits(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) -> anyhow::Result<rbw::protocol::SshLimits> {
+    let index_file = gate_index_file().await?;
+    let mut state = state.lock().await;
+    let state = &mut *state;
+    let Some(keys) = state.priv_key.as_ref() else {
+        return Err(anyhow::anyhow!("agent is locked"));
+    };
+    state.gate.ensure(keys, &index_file)?;
+    state
+        .gate
+        .ssh_limits()
+        .cloned()
+        .context("the agent has no trusted record of the vault")
+}
+
+pub async fn get_ssh_limits(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+) -> anyhow::Result<()> {
+    let limits = ssh_limits(&state).await?;
+    sock.send(&rbw::protocol::Response::SshLimits { limits })
+        .await
+}
+
+pub async fn set_ssh_keys(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    list: rbw::protocol::SshList,
+    keys: Option<Vec<String>>,
+) -> anyhow::Result<()> {
+    change_ssh_keys(&state, environment, sock.peer(), list, keys).await?;
+    respond_ack(sock).await
+}
+
+// Always asks for the master password, also right after unlocking: that
+// prompt could not say what the new list is.
+pub async fn change_ssh_keys(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    peer: Option<crate::sock::Peer>,
+    list: rbw::protocol::SshList,
+    keys: Option<Vec<String>>,
+) -> anyhow::Result<()> {
+    unlock_state(
+        state.clone(),
+        environment,
+        peer,
+        Some("change how ssh keys are used"),
+        None,
+    )
+    .await?;
+    if *ssh_limits(state).await?.get_mut(list) == keys {
+        return Ok(());
+    }
+
+    let in_vault = vault_ssh_keys(state, environment, peer).await?;
+    let mut shown = Vec::new();
+    for fingerprint in keys.iter().flatten() {
+        let key = in_vault
+            .iter()
+            .find(|key| key.fingerprint == *fingerprint)
+            .with_context(|| {
+                format!(
+                    "no ssh key in the vault matches {}. if it is new, run \
+                     `rbw sync` first",
+                    printable(fingerprint, 60)
+                )
+            })?;
+        shown.push(format!(
+            "\n\"{}\" {fingerprint}",
+            printable(&key.name, 60)
+        ));
+    }
+
+    let requester = Requester::of(peer);
+    let _prompt = PROMPT.lock().await;
+    master_password_reprompt(
+        state,
+        environment,
+        &format!(
+            "Type the master password to {}{}\n\nAsked for by: {}{}",
+            ssh_list_change(list, keys.as_deref()),
+            shown.concat(),
+            requester.name,
+            requester.started_by()
+        ),
+    )
+    .await?;
+
+    let index_file = gate_index_file().await?;
+    // read again: another change may have been made while asking
+    let mut limits = ssh_limits(state).await?;
+    *limits.get_mut(list) = keys;
+    let mut state = state.lock().await;
+    let state = &mut *state;
+    let Some(user_keys) = state.priv_key.as_ref() else {
+        return Err(anyhow::anyhow!("agent is locked"));
+    };
+    state.gate.set_ssh_limits(user_keys, &index_file, limits)
+}
+
+fn ssh_list_change(
+    list: rbw::protocol::SshList,
+    keys: Option<&[String]>,
+) -> &'static str {
+    use rbw::protocol::SshList::{Allowed, Confirmed};
+
+    match (list, keys) {
+        (Allowed, None) => "let the ssh agent use every key in the vault",
+        (Allowed, Some([])) => "let the ssh agent use no key",
+        (Allowed, Some(_)) => "let the ssh agent use only these keys:",
+        (Confirmed, None | Some([])) => {
+            "let the ssh agent sign with every key without asking"
+        }
+        (Confirmed, Some(_)) => {
+            "let the ssh agent ask before signing only with these keys:"
+        }
+    }
+}
+
+fn check_ssh_key_allowed(
+    limits: &rbw::protocol::SshLimits,
+    fingerprint: &str,
+) -> anyhow::Result<()> {
+    if limits.allows(fingerprint) {
+        return Ok(());
+    }
+    log::warn!(
+        "refused to sign with {fingerprint}, which is not in ssh_keys"
+    );
+    Err(anyhow::anyhow!(
+        "the ssh key {fingerprint} is not in ssh_keys"
+    ))
 }
 
 pub async fn find_ssh_private_key(
@@ -1467,19 +1643,12 @@ pub async fn find_ssh_private_key(
     used_for: &str,
 ) -> anyhow::Result<ssh_agent_lib::ssh_key::PrivateKey> {
     let fingerprint = ssh_fingerprint(&request_public_key);
-    // clients can ask for a signature with a key that was not listed
-    let config = rbw::config::Config::load_async().await?;
-    if !config.allows_ssh_key(&fingerprint) {
-        log::warn!(
-            "refused to sign with {fingerprint}, which is not in ssh_keys"
-        );
-        return Err(anyhow::anyhow!(
-            "the ssh key {fingerprint} is not in ssh_keys"
-        ));
-    }
-
     let environment = {
         let state = state.lock().await;
+        // before the first unlock, this has to wait until after it
+        if let Some(limits) = state.gate.ssh_limits() {
+            check_ssh_key_allowed(limits, &fingerprint)?;
+        }
         state.set_timeout();
         state.last_environment().clone()
     };
@@ -1487,6 +1656,9 @@ pub async fn find_ssh_private_key(
     let confirmed =
         unlock_state(state.clone(), &environment, peer, Some(&purpose), None)
             .await?;
+    // clients can ask for a signature with a key that was not listed
+    let limits = ssh_limits(&state).await?;
+    check_ssh_key_allowed(&limits, &fingerprint)?;
 
     let request_bytes = request_public_key.to_bytes();
 
@@ -1525,7 +1697,7 @@ pub async fn find_ssh_private_key(
                         anyhow::anyhow!("Matching entry has no private key")
                     })?;
 
-                if config.confirms_ssh_key(&fingerprint) && !confirmed {
+                if limits.confirms(&fingerprint) && !confirmed {
                     let name = decrypt_cipher(
                         state.clone(),
                         &environment,

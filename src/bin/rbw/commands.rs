@@ -1227,15 +1227,49 @@ const HELP_NOTES: &str = r"
 ";
 
 pub fn config_show() -> anyhow::Result<()> {
-    let config = rbw::config::Config::load()?;
-    serde_json::to_writer_pretty(std::io::stdout(), &config)
+    #[derive(serde::Serialize)]
+    struct Shown {
+        #[serde(flatten)]
+        config: rbw::config::Config,
+        #[serde(flatten)]
+        ssh_limits: Option<rbw::protocol::SshLimits>,
+    }
+
+    let shown = Shown {
+        config: rbw::config::Config::load()?,
+        // not worth starting or unlocking the agent for
+        ssh_limits: crate::actions::ssh_limits()
+            .inspect_err(|_| {
+                log::warn!(
+                    "ssh_keys and ssh_confirm_keys are only shown while the \
+                     agent is unlocked"
+                );
+            })
+            .ok(),
+    };
+    serde_json::to_writer_pretty(std::io::stdout(), &shown)
         .context("failed to write config to stdout")?;
     println!();
 
     Ok(())
 }
 
+// the agent keeps these, where nothing else can change them
+fn ssh_list(key: &str) -> Option<rbw::protocol::SshList> {
+    match key {
+        "ssh_keys" => Some(rbw::protocol::SshList::Allowed),
+        "ssh_confirm_keys" => Some(rbw::protocol::SshList::Confirmed),
+        _ => None,
+    }
+}
+
 pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
+    if let Some(list) = ssh_list(key) {
+        let keys = parse_ssh_keys(value)?;
+        ensure_agent()?;
+        return crate::actions::set_ssh_keys(list, Some(keys));
+    }
+
     let mut config = rbw::config::Config::load_unpinned()
         .unwrap_or_else(|_| rbw::config::Config::new());
     match key {
@@ -1284,10 +1318,6 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
                 .parse()
                 .context("failed to parse value for phone_unlock")?;
         }
-        "ssh_keys" => config.ssh_keys = Some(parse_ssh_keys(value)?),
-        "ssh_confirm_keys" => {
-            config.ssh_confirm_keys = Some(parse_ssh_keys(value)?);
-        }
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -1324,6 +1354,11 @@ fn parse_ssh_keys(value: &str) -> anyhow::Result<Vec<String>> {
 }
 
 pub fn config_unset(key: &str) -> anyhow::Result<()> {
+    if let Some(list) = ssh_list(key) {
+        ensure_agent()?;
+        return crate::actions::set_ssh_keys(list, None);
+    }
+
     let mut config = rbw::config::Config::load_unpinned()
         .unwrap_or_else(|_| rbw::config::Config::new());
     match key {
@@ -1340,8 +1375,6 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         "pinentry" => config.pinentry = rbw::config::default_pinentry(),
         "touch_id" => config.touch_id = false,
         "phone_unlock" => config.phone_unlock = false,
-        "ssh_keys" => config.ssh_keys = None,
-        "ssh_confirm_keys" => config.ssh_confirm_keys = None,
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
