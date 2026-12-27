@@ -25,6 +25,8 @@ pub struct Config {
     // sha256 fingerprints of the only keys that the ssh agent may use. unset
     // is every key, empty is none
     pub ssh_keys: Option<Vec<String>>,
+    // those that the user has to confirm every signature with
+    pub ssh_confirm_keys: Option<Vec<String>>,
     pub client_cert_path: Option<std::path::PathBuf>,
     // backcompat, no longer generated in new configs
     #[serde(skip_serializing)]
@@ -46,6 +48,7 @@ impl Default for Config {
             touch_id: false,
             phone_unlock: false,
             ssh_keys: None,
+            ssh_confirm_keys: None,
             client_cert_path: None,
             device_id: None,
         }
@@ -105,6 +108,9 @@ impl Config {
         }
         if policy.ssh_keys.is_some() {
             self.ssh_keys = policy.ssh_keys;
+        }
+        if policy.ssh_confirm_keys.is_some() {
+            self.ssh_confirm_keys = policy.ssh_confirm_keys;
         }
         self
     }
@@ -266,6 +272,13 @@ impl Config {
             .is_none_or(|keys| keys.iter().any(|key| key == fingerprint))
     }
 
+    pub fn confirms_ssh_key(&self, fingerprint: &str) -> bool {
+        self.ssh_confirm_keys
+            .iter()
+            .flatten()
+            .any(|key| key == fingerprint)
+    }
+
     pub fn server_name(&self) -> String {
         self.base_url
             .clone()
@@ -326,6 +339,21 @@ mod test {
 
         let config = with_ssh_keys(r#"{"ssh_keys":[]}"#, "{}");
         assert!(!config.allows_ssh_key("SHA256:a"));
+    }
+
+    #[test]
+    fn confirms_only_the_listed_ssh_keys() {
+        let listed = r#"{"ssh_confirm_keys":["SHA256:a"]}"#;
+        for (config, policy, confirms) in [
+            ("{}", "{}", false),
+            (listed, "{}", true),
+            ("{}", listed, true),
+            (r#"{"ssh_confirm_keys":[]}"#, listed, true),
+        ] {
+            let config = with_ssh_keys(config, policy);
+            assert_eq!(config.confirms_ssh_key("SHA256:a"), confirms);
+            assert!(!config.confirms_ssh_key("SHA256:b"));
+        }
     }
 
     #[test]

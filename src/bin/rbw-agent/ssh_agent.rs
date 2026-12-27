@@ -84,6 +84,7 @@ impl ssh_agent_lib::agent::Session for SshSession {
             self.state.clone(),
             self.peer,
             pubkey,
+            &used_for(&request.data),
         )
         .await
         .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))?;
@@ -150,11 +151,53 @@ impl ssh_agent_lib::agent::Session for SshSession {
     }
 }
 
+// Says what a signature is for, from the data that is signed, so a client
+// can't claim something else.
+fn used_for(data: &[u8]) -> String {
+    login_user(data).map_or_else(
+        || {
+            namespace(data).map_or_else(
+                || "for an unknown purpose".to_string(),
+                |namespace| format!("for a signature for \"{namespace}\""),
+            )
+        },
+        |user| format!("to log in as \"{user}\""),
+    )
+}
+
+// RFC 4252, section 7
+fn login_user(data: &[u8]) -> Option<String> {
+    const USERAUTH_REQUEST: u8 = 50;
+
+    let (_session, rest) = ssh_string(data)?;
+    let rest = rest.strip_prefix(&[USERAUTH_REQUEST])?;
+    let (user, rest) = ssh_string(rest)?;
+    let (service, rest) = ssh_string(rest)?;
+    let (method, _) = ssh_string(rest)?;
+    if service != b"ssh-connection" || !method.starts_with(b"publickey") {
+        return None;
+    }
+    Some(String::from_utf8_lossy(user).to_string())
+}
+
+// what ssh-keygen -Y sign makes, for example for git
+fn namespace(data: &[u8]) -> Option<String> {
+    let (namespace, _) = ssh_string(data.strip_prefix(b"SSHSIG")?)?;
+    Some(String::from_utf8_lossy(namespace).to_string())
+}
+
+fn ssh_string(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = data.split_first_chunk::<4>()?;
+    rest.split_at_checked(usize::try_from(u32::from_be_bytes(*len)).ok()?)
+}
+
 #[cfg(test)]
 mod test {
     use std::os::unix::fs::PermissionsExt as _;
 
     const EMAIL: &str = "test@example.com";
+    const PASSWORD: &str = "hunter2";
+    const CANCEL: &str = "ERR 83886179 cancelled";
 
     fn keys() -> rbw::locked::Keys {
         let mut key = rbw::locked::Vec::new();
@@ -163,12 +206,42 @@ mod test {
     }
 
     fn encrypted(plaintext: &str) -> String {
-        rbw::cipherstring::CipherString::encrypt_symmetric(
-            &keys(),
-            plaintext.as_bytes(),
-        )
-        .unwrap()
-        .to_string()
+        encrypted_with(&keys(), plaintext.as_bytes())
+    }
+
+    fn encrypted_with(keys: &rbw::locked::Keys, plaintext: &[u8]) -> String {
+        rbw::cipherstring::CipherString::encrypt_symmetric(keys, plaintext)
+            .unwrap()
+            .to_string()
+    }
+
+    fn string(s: &str) -> Vec<u8> {
+        let len = u32::try_from(s.len()).unwrap();
+        [&len.to_be_bytes(), s.as_bytes()].concat()
+    }
+
+    fn login(user: &str) -> Vec<u8> {
+        [
+            string("session"),
+            vec![50],
+            string(user),
+            string("ssh-connection"),
+            string("publickey-hostbound-v00@openssh.com"),
+            vec![1],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn says_what_a_signature_is_for() {
+        assert_eq!(super::used_for(&login("root")), "to log in as \"root\"");
+        assert_eq!(
+            super::used_for(&[b"SSHSIG".to_vec(), string("git")].concat()),
+            "for a signature for \"git\""
+        );
+        for unknown in [&b""[..], b"hello", b"SSHSIG\xff\xff\xff\xffgit"] {
+            assert_eq!(super::used_for(unknown), "for an unknown purpose");
+        }
     }
 
     #[test]
@@ -182,6 +255,8 @@ mod test {
     struct Setup {
         state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
         prompts: std::path::PathBuf,
+        // what the user does with the next prompts
+        answer: std::path::PathBuf,
         // encrypted, in the order of the names
         private_keys: Vec<String>,
     }
@@ -190,6 +265,11 @@ mod test {
         fn asked(&self) -> usize {
             std::fs::read_to_string(&self.prompts)
                 .map_or(0, |prompts| prompts.lines().count())
+        }
+
+        fn last_prompt(&self) -> String {
+            let prompts = std::fs::read_to_string(&self.prompts).unwrap();
+            prompts.lines().last().unwrap().to_string()
         }
     }
 
@@ -205,16 +285,20 @@ mod test {
         }
         rbw::dirs::make_all().unwrap();
 
-        // notes that it was started, then cancels
+        // notes what it was asked, one line each
         let prompts = dir.join("prompts");
+        let answer = dir.join("answer");
+        std::fs::write(&answer, CANCEL).unwrap();
         let pinentry = dir.join("pinentry");
         std::fs::write(
             &pinentry,
             format!(
-                "#!/bin/sh\necho asked >> '{}'\necho OK\n\
+                "#!/bin/sh\necho OK\n\
                  while read -r line; do case $line in\n\
-                 GETPIN*) echo 'ERR 83886179 cancelled';;\n\
+                 GETPIN*) cat '{}'; echo;;\n\
+                 SETDESC*) printf '%s\\n' \"$line\" >> '{}'; echo OK;;\n\
                  *) echo OK;;\nesac; done\n",
+                answer.display(),
                 prompts.display()
             ),
         )
@@ -263,10 +347,21 @@ mod test {
             });
         }
 
+        let mut password = rbw::locked::Vec::new();
+        password.extend(PASSWORD.bytes());
+        let identity = rbw::identity::Identity::new(
+            EMAIL,
+            &rbw::locked::Password::new(password),
+            rbw::api::KdfType::Pbkdf2,
+            5000,
+            None,
+            None,
+        )
+        .unwrap();
         let mut db = rbw::db::Db::new();
         db.kdf = Some(rbw::api::KdfType::Pbkdf2);
-        db.iterations = Some(600_000);
-        db.protected_key = Some(encrypted("unused"));
+        db.iterations = Some(5000);
+        db.protected_key = Some(encrypted_with(&identity.keys, &[1; 64]));
         db.protected_private_key = Some(encrypted("unused"));
         db.entries = entries;
         let server = rbw::config::Config::load().unwrap().server_name();
@@ -295,6 +390,7 @@ mod test {
         Setup {
             state,
             prompts,
+            answer,
             private_keys,
         }
     }
@@ -436,6 +532,83 @@ mod test {
             .await
             .unwrap_err();
         assert_eq!(setup.asked(), 0);
+    }
+
+    #[test]
+    fn asks_for_every_signature_with_a_key_to_confirm() {
+        crate::test_home::run(
+            "ssh_agent::test::asks_for_every_signature_with_a_key_to_confirm",
+            confirm_keys,
+        );
+    }
+
+    #[tokio::main]
+    async fn confirm_keys(dir: &std::path::Path) {
+        use ssh_agent_lib::agent::Session as _;
+
+        let setup = setup(dir, &["admin", "daily"]);
+        let [admin, daily] = ["admin.pub", "daily.pub"].map(|file| {
+            std::fs::read_to_string(dir.join(file))
+                .unwrap()
+                .parse::<ssh_agent_lib::ssh_key::PublicKey>()
+                .unwrap()
+        });
+        let mut config = rbw::config::Config::load_unpinned().unwrap();
+        config.ssh_confirm_keys = Some(vec![admin
+            .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
+            .to_string()]);
+        config.save().unwrap();
+        let mut session = super::SshSession {
+            state: setup.state.clone(),
+            peer: None,
+        };
+        let request = |key: &ssh_agent_lib::ssh_key::PublicKey| {
+            ssh_agent_lib::proto::SignRequest {
+                pubkey: key.key_data().clone(),
+                data: login("root"),
+                flags: 0,
+            }
+        };
+
+        assert_eq!(session.request_identities().await.unwrap().len(), 2);
+        session.sign(request(&daily)).await.unwrap();
+        assert_eq!(setup.asked(), 0);
+
+        session.sign(request(&admin)).await.unwrap_err();
+        assert_eq!(setup.asked(), 1);
+        let prompt = setup.last_prompt();
+        assert!(
+            prompt.contains(
+                "sign with the ssh key \"admin\" to log in as \"root\""
+            ),
+            "{prompt}"
+        );
+
+        std::fs::write(&setup.answer, "D wrong\nOK").unwrap();
+        session.sign(request(&admin)).await.unwrap_err();
+        assert_eq!(setup.asked(), 4);
+
+        let typed = format!("D {PASSWORD}\nOK");
+        std::fs::write(&setup.answer, &typed).unwrap();
+        for asked in [5, 6] {
+            session.sign(request(&admin)).await.unwrap();
+            assert_eq!(setup.asked(), asked);
+        }
+
+        // unlocking for a signature confirms that one, but not the next
+        setup.state.lock().await.clear();
+        for asked in [7, 8] {
+            session.sign(request(&admin)).await.unwrap();
+            assert_eq!(setup.asked(), asked);
+        }
+
+        // unlocking for something else confirms nothing
+        setup.state.lock().await.clear();
+        session.sign(request(&daily)).await.unwrap();
+        assert_eq!(setup.asked(), 9);
+        std::fs::write(&setup.answer, CANCEL).unwrap();
+        session.sign(request(&admin)).await.unwrap_err();
+        assert_eq!(setup.asked(), 10);
     }
 
     fn run(command: &mut std::process::Command) {

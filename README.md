@@ -104,6 +104,9 @@ configuration options:
 * `ssh_keys`: The SHA256 fingerprints of the ssh keys that the ssh agent may
   use on this computer, separated by commas. Defaults to every key in the
   vault if unset. See "SSH Agent" below.
+* `ssh_confirm_keys`: The SHA256 fingerprints of the ssh keys that need a
+  confirmation for every signature, separated by commas. Defaults to none. See
+  "SSH Agent" below.
 
 ### Touch ID
 
@@ -214,8 +217,8 @@ work. The file is optional, and so are all keys:
 ```
 
 The keys are `base_url`, `identity_url`, `ui_url`, `notifications_url`,
-`pinentry` and `ssh_keys`, which is a list of strings. When set, they replace
-the values from `rbw config`.
+`pinentry`, `ssh_keys` and `ssh_confirm_keys`. The last two are lists of
+strings. When set, they replace the values from `rbw config`.
 
 ### Profiles
 
@@ -323,6 +326,22 @@ is logged when a program lists the keys. Anything running as you can change
 this setting, unless it is pinned: see "Pinning settings" above. It also only
 limits the ssh agent: `rbw get` can still read the private keys, which is what
 master password reprompt is for.
+
+For a key that opens something important, the agent can ask you before every
+signature:
+
+```sh
+rbw config set ssh_confirm_keys "$(rbw get --field=fingerprint admin)"
+```
+
+It asks for a fingerprint if `touch_id` is set up, and otherwise, or if you
+cancel that, for the master password. The prompt names the key, the program
+that asked and the user you log in as, but not the machine. Unlocking the agent
+for a signature also confirms that signature, except from the phone. If
+`ssh_keys` is set too, the key has to be in both. As with `ssh_keys`, pin the
+setting and turn on master password reprompt for the entry, or something
+running as you can get around it. A fingerprint that is not in the vault is
+logged here too: until you correct it, the key you meant signs without asking.
 
 To only choose which key `ssh` offers, save its public key and name it in
 `~/.ssh/config`:
