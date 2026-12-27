@@ -54,19 +54,20 @@ impl ssh_agent_lib::agent::Session for SshSession {
         Vec<ssh_agent_lib::proto::Identity>,
         ssh_agent_lib::error::AgentError,
     > {
-        crate::actions::get_ssh_public_keys(self.state.clone(), self.peer)
+        Ok(
+            crate::actions::get_ssh_public_keys(
+                self.state.clone(),
+                self.peer,
+            )
             .await
             .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))?
             .into_iter()
-            .map(|p| {
-                p.parse::<ssh_agent_lib::ssh_key::PublicKey>()
-                    .map(|pk| ssh_agent_lib::proto::Identity {
-                        pubkey: pk.key_data().clone(),
-                        comment: String::new(),
-                    })
-                    .map_err(ssh_agent_lib::error::AgentError::other)
+            .map(|key| ssh_agent_lib::proto::Identity {
+                pubkey: key.key_data().clone(),
+                comment: String::new(),
             })
-            .collect()
+            .collect(),
+        )
     }
 
     async fn sign(
@@ -178,8 +179,23 @@ mod test {
         );
     }
 
-    #[tokio::main]
-    async fn sign_in(dir: &std::path::Path) {
+    struct Setup {
+        state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+        prompts: std::path::PathBuf,
+        // encrypted, in the order of the names
+        private_keys: Vec<String>,
+    }
+
+    impl Setup {
+        fn asked(&self) -> usize {
+            std::fs::read_to_string(&self.prompts)
+                .map_or(0, |prompts| prompts.lines().count())
+        }
+    }
+
+    // an unlocked agent with an ssh key for each name, whose public key is in
+    // <name>.pub
+    fn setup(dir: &std::path::Path, names: &[&str]) -> Setup {
         for file in [
             rbw::dirs::config_file(),
             rbw::dirs::db_file("default", EMAIL),
@@ -208,47 +224,51 @@ mod test {
             std::fs::Permissions::from_mode(0o700),
         )
         .unwrap();
-        let asked = || {
-            std::fs::read_to_string(&prompts)
-                .map_or(0, |prompts| prompts.lines().count())
-        };
 
         let mut config = rbw::config::Config::new();
         config.email = Some(EMAIL.to_string());
         config.pinentry = pinentry.to_str().unwrap().to_string();
         config.save().unwrap();
 
-        let key = dir.join("key");
-        run(std::process::Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(&key));
-        let public = std::fs::read_to_string(dir.join("key.pub")).unwrap();
-        let private = encrypted(&std::fs::read_to_string(&key).unwrap());
-        // only the agent can sign from here on
-        std::fs::remove_file(&key).unwrap();
+        let mut private_keys = vec![];
+        let mut entries = vec![];
+        for name in names {
+            let key = dir.join(name);
+            run(std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&key));
+            let public =
+                std::fs::read_to_string(key.with_extension("pub")).unwrap();
+            let private = encrypted(&std::fs::read_to_string(&key).unwrap());
+            // only the agent can sign from here on
+            std::fs::remove_file(&key).unwrap();
+            private_keys.push(private.clone());
+            entries.push(rbw::db::Entry {
+                id: (*name).to_string(),
+                org_id: None,
+                folder: None,
+                folder_id: None,
+                name: encrypted(name),
+                data: rbw::db::EntryData::SshKey {
+                    private_key: Some(private),
+                    public_key: Some(encrypted(public.trim())),
+                    fingerprint: None,
+                },
+                fields: vec![],
+                notes: None,
+                history: vec![],
+                key: None,
+                master_password_reprompt:
+                    rbw::api::CipherRepromptType::Password,
+            });
+        }
 
         let mut db = rbw::db::Db::new();
         db.kdf = Some(rbw::api::KdfType::Pbkdf2);
         db.iterations = Some(600_000);
         db.protected_key = Some(encrypted("unused"));
         db.protected_private_key = Some(encrypted("unused"));
-        db.entries = vec![rbw::db::Entry {
-            id: "a".to_string(),
-            org_id: None,
-            folder: None,
-            folder_id: None,
-            name: encrypted("laptop"),
-            data: rbw::db::EntryData::SshKey {
-                private_key: Some(private.clone()),
-                public_key: Some(encrypted(public.trim())),
-                fingerprint: None,
-            },
-            fields: vec![],
-            notes: None,
-            history: vec![],
-            key: None,
-            master_password_reprompt: rbw::api::CipherRepromptType::Password,
-        }];
+        db.entries = entries;
         let server = rbw::config::Config::load().unwrap().server_name();
         assert!(rbw::dirs::db_file(&server, EMAIL).starts_with(dir));
         db.save(&server, EMAIL).unwrap();
@@ -272,6 +292,17 @@ mod test {
                 clipboard: None,
             },
         ));
+        Setup {
+            state,
+            prompts,
+            private_keys,
+        }
+    }
+
+    #[tokio::main]
+    async fn sign_in(dir: &std::path::Path) {
+        let setup = setup(dir, &["key"]);
+        let state = setup.state.clone();
         tokio::spawn(super::SshAgent::new(state.clone()).run());
         let socket = rbw::dirs::ssh_agent_socket_file();
         for _ in 0..100 {
@@ -303,7 +334,7 @@ mod test {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(asked(), 0);
+        assert_eq!(setup.asked(), 0);
         let signature = dir.join("message.sig");
         run(std::process::Command::new("ssh-keygen")
             .args(["-Y", "check-novalidate", "-n", "test", "-s"])
@@ -317,19 +348,94 @@ mod test {
             state.clone(),
             &environment,
             None,
-            &private,
+            &setup.private_keys[0],
             None,
             None,
             crate::gate::Use::Release,
         )
         .await
         .unwrap_err();
-        assert_eq!(asked(), 1);
+        assert_eq!(setup.asked(), 1);
 
         state.lock().await.clear();
         assert!(!sign().await.unwrap().status.success());
         assert!(!signature.exists());
-        assert!(asked() > 1);
+        assert!(setup.asked() > 1);
+    }
+
+    #[test]
+    fn uses_only_the_configured_keys() {
+        crate::test_home::run(
+            "ssh_agent::test::uses_only_the_configured_keys",
+            limit_keys,
+        );
+    }
+
+    #[tokio::main]
+    async fn limit_keys(dir: &std::path::Path) {
+        use ssh_agent_lib::agent::Session as _;
+
+        let setup = setup(dir, &["ours", "other"]);
+        let [ours, other] = ["ours.pub", "other.pub"].map(|file| {
+            std::fs::read_to_string(dir.join(file))
+                .unwrap()
+                .parse::<ssh_agent_lib::ssh_key::PublicKey>()
+                .unwrap()
+        });
+        let fingerprint = ours
+            .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
+            .to_string();
+        let missing = format!("SHA256:{}", "A".repeat(43));
+        let mut session = super::SshSession {
+            state: setup.state.clone(),
+            peer: None,
+        };
+
+        for (ssh_keys, allowed) in [
+            (None, vec![&ours, &other]),
+            (Some(vec![fingerprint.clone()]), vec![&ours]),
+            (Some(vec![missing, fingerprint]), vec![&ours]),
+            (Some(vec![]), vec![]),
+        ] {
+            let mut config = rbw::config::Config::load_unpinned().unwrap();
+            config.ssh_keys = ssh_keys;
+            config.save().unwrap();
+
+            let listed: Vec<_> = session
+                .request_identities()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|identity| identity.pubkey)
+                .collect();
+            let expected: Vec<_> =
+                allowed.iter().map(|key| key.key_data().clone()).collect();
+            assert_eq!(listed, expected);
+
+            for key in [&ours, &other] {
+                let signed = session
+                    .sign(ssh_agent_lib::proto::SignRequest {
+                        pubkey: key.key_data().clone(),
+                        data: b"hello".to_vec(),
+                        flags: 0,
+                    })
+                    .await;
+                assert_eq!(signed.is_ok(), allowed.contains(&key));
+            }
+        }
+
+        // a key that is refused anyway is not worth a prompt
+        setup.state.lock().await.clear();
+        assert_eq!(session.request_identities().await.unwrap().len(), 0);
+        session
+            .sign(ssh_agent_lib::proto::SignRequest {
+                pubkey: other.key_data().clone(),
+                data: b"hello".to_vec(),
+                flags: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(setup.asked(), 0);
     }
 
     fn run(command: &mut std::process::Command) {

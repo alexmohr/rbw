@@ -101,6 +101,9 @@ configuration options:
 * `phone_unlock`: Set to `true` to also be able to unlock with an approval in
   the Bitwarden app on your phone. Defaults to `false`. See "Unlocking with
   your phone" below.
+* `ssh_keys`: The SHA256 fingerprints of the ssh keys that the ssh agent may
+  use on this computer, separated by commas. Defaults to every key in the
+  vault if unset. See "SSH Agent" below.
 
 ### Touch ID
 
@@ -210,8 +213,9 @@ work. The file is optional, and so are all keys:
 }
 ```
 
-The keys are `base_url`, `identity_url`, `ui_url`, `notifications_url` and
-`pinentry`. When set, they replace the values from `rbw config`.
+The keys are `base_url`, `identity_url`, `ui_url`, `notifications_url`,
+`pinentry` and `ssh_keys`, which is a list of strings. When set, they replace
+the values from `rbw config`.
 
 ### Profiles
 
@@ -304,8 +308,24 @@ password, but signing with it does not: while the agent is unlocked, anything
 running as you can sign, as with `ssh-agent`. Each signature restarts the lock
 timeout. When the agent is locked, `ssh` waits until you unlock it.
 
-The agent offers every ssh key in the vault. To use only one of them, save its
-public key and name it in `~/.ssh/config`:
+The agent offers every ssh key in the vault, and signs with any of them. If
+several computers share the vault but each has a key of its own, limit each one
+to its key:
+
+```sh
+rbw config set ssh_keys "$(rbw get --field=fingerprint laptop)"
+```
+
+The agent then neither lists the other keys nor signs with them. Separate
+several fingerprints with commas. An empty value allows no key, and `rbw config
+unset ssh_keys` allows every key again. A fingerprint that is not in the vault
+is logged when a program lists the keys. Anything running as you can change
+this setting, unless it is pinned: see "Pinning settings" above. It also only
+limits the ssh agent: `rbw get` can still read the private keys, which is what
+master password reprompt is for.
+
+To only choose which key `ssh` offers, save its public key and name it in
+`~/.ssh/config`:
 
 ```
 Host *
