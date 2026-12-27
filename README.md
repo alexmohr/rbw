@@ -188,6 +188,9 @@ configuration options:
   executable to use. Defaults to `pinentry`.
 * `touch_id`: Set to `true` to unlock with Touch ID instead of the master
   password. Only on macOS. Defaults to `false`. See "Touch ID" below.
+* `yubikey`: Set to `true` to unlock with a YubiKey instead of the master
+  password. Needs a build with the `yubikey` feature. Defaults to `false`. See
+  "YubiKey" below.
 * `phone_unlock`: Set to `true` to also be able to unlock with an approval in
   the Bitwarden app on your phone. Defaults to `false`. See "Unlocking with
   your phone" below.
@@ -223,6 +226,45 @@ The enclave key is not tied to `rbw-agent`: something running as you can read
 the stored file and show a Touch ID dialog of its own, and if you approve that,
 it has the vault key. Look at what the dialog says before you touch the sensor.
 
+### YubiKey
+
+`rbw config set yubikey true` lets a YubiKey unlock the agent, with its FIDO2
+PIN and a touch. This needs a YubiKey 5 or another security key with the FIDO2
+extension `hmac-secret`, a PIN on it (`ykman fido access change-pin` sets one),
+and a build with the `yubikey` feature, which is off by default:
+
+    cargo install --locked rbw --features yubikey
+
+The feature needs Rust 1.89 and, on Linux, `pkg-config` and the headers of
+`libudev` (`libudev-dev` on Debian). It can't be built for musl, so the static
+binaries don't have it. On Linux, your user also needs access to the key, which
+the udev rules of current distributions give to whoever is logged in locally.
+
+The next time you type the master password with the YubiKey plugged in, the
+agent asks for the PIN and for two touches. It encrypts the vault key with a
+secret that only this YubiKey can calculate, and stores the result next to the
+local copy of the vault. Neither the master password nor the PIN is stored.
+
+From then on, the agent asks for the PIN through `pinentry`, and then for a
+touch. If you cancel, if the YubiKey is not plugged in or if anything goes
+wrong, it asks for the master password, so you don't need a second YubiKey as
+a backup. It never tries a PIN twice, but keep in mind that the YubiKey blocks
+FIDO2 after 8 wrong ones in a row.
+
+`rbw config unset yubikey` and `rbw purge` delete the stored file. To use
+another YubiKey, unset the option and set it again.
+
+As with Touch ID, this only unlocks the agent: entries with master password
+reprompt still ask for the master password. And something running as you can
+read the stored file and ask for the PIN and a touch itself, so look at what
+the dialog says first.
+
+The YubiKey has to be plugged into the computer where `rbw-agent` runs. This is
+not about the two-factor login to the server, for which WebAuthn is not
+supported.
+
+With `touch_id` turned on too, the agent asks for a fingerprint first.
+
 ### Unlocking with your phone
 
 `rbw config set phone_unlock true` lets you unlock the agent from another
@@ -244,10 +286,10 @@ address and the time. That is in the password dialog. If you didn't just start
 something that needs your vault, deny the request. Requests that you don't
 answer expire after 15 minutes.
 
-With `touch_id` turned on too, the agent asks for a fingerprint first, and asks
-the phone once you cancel that dialog or it can't be used. In an ssh session it
-skips Touch ID. It can't tell that you are away inside of `tmux` or `screen`:
-the Touch ID dialog comes first there.
+With `touch_id` or `yubikey` turned on too, the agent asks for those first, and
+asks the phone once you cancel that dialog or it can't be used. In an ssh
+session it skips both. It can't tell that you are away inside of `tmux` or
+`screen`: their dialogs come first there.
 
 Like a fingerprint, an approval only unlocks the agent: entries with master
 password reprompt still ask for the master password.

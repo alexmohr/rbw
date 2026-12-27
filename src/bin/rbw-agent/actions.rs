@@ -84,7 +84,8 @@ pub async fn login(
 ) -> anyhow::Result<()> {
     let db = load_db().await.unwrap_or_else(|_| rbw::db::Db::new());
 
-    if db.needs_login() {
+    let logs_in = db.needs_login();
+    if logs_in {
         let url_str = config_base_url().await?;
         let url = reqwest::Url::parse(&url_str)
             .context("failed to parse base url")?;
@@ -219,6 +220,10 @@ pub async fn login(
                 }
             }
         }
+    }
+    if logs_in {
+        let _prompt = PROMPT.lock().await;
+        set_up_yubikey(&state, environment, Some(&mut *sock)).await;
     }
 
     respond_ack(sock).await?;
@@ -380,15 +385,15 @@ async fn login_success(
     Ok(())
 }
 
-// whether the user unlocked it for this request with a fingerprint or the
-// master password. an approval on the phone doesn't count: the app can't show
-// what it is for
+// whether the user unlocked it for this request with a fingerprint, a yubikey
+// or the master password. an approval on the phone doesn't count: the app
+// can't show what it is for
 pub async fn unlock_state(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
     peer: Option<crate::sock::Peer>,
     purpose: Option<&str>,
-    sock: Option<&mut crate::sock::Sock>,
+    mut sock: Option<&mut crate::sock::Sock>,
 ) -> anyhow::Result<bool> {
     if state.lock().await.needs_unlock() {
         let db = load_db().await?;
@@ -423,17 +428,20 @@ pub async fn unlock_state(
             unlock_desc(&rbw::dirs::profile(), &requester, purpose);
         let phone_unlock =
             rbw::config::Config::load_async().await?.phone_unlock;
-        // nobody is there to touch the sensor, and the dialog would keep
-        // the phone from being asked
-        let touch_id_file =
+        // nobody is there to touch the sensor or the yubikey, and the dialog
+        // would keep the phone from being asked
+        let (touch_id_file, yubikey_file) =
             if phone_unlock && crate::process::is_remote(&requester.chain) {
-                None
+                (None, None)
             } else {
-                touch_id_file().await?
+                (touch_id_file().await?, yubikey_file().await?)
             };
 
         // one request on the phone at a time, too
-        let _prompt = if phone_unlock || touch_id_file.is_some() {
+        let _prompt = if phone_unlock
+            || touch_id_file.is_some()
+            || yubikey_file.is_some()
+        {
             let guard = PROMPT.lock().await;
             // the dialog we waited behind may have unlocked it
             if !state.lock().await.needs_unlock() {
@@ -466,6 +474,33 @@ pub async fn unlock_state(
             }
         }
 
+        let mut yubikey_err = None;
+        if let Some(file) = yubikey_file {
+            match yubikey_unlock(
+                &file,
+                &desc,
+                environment,
+                sock.as_deref_mut(),
+                &protected_private_key,
+                &db.protected_org_keys,
+            )
+            .await
+            {
+                // not noted as unlocked_by, like a fingerprint
+                Ok(Some((keys, org_keys))) => {
+                    unlock_success(state, keys, org_keys).await?;
+                    return Ok(true);
+                }
+                Ok(None) => {}
+                // never tried again with the same dialog: the yubikey locks
+                // itself after a few wrong PINs
+                Err(e) => {
+                    log::warn!("failed to unlock with the yubikey: {e:#}");
+                    yubikey_err = Some(format!("YubiKey: {e:#}"));
+                }
+            }
+        }
+
         let mut approval = None;
         if phone_unlock {
             match rbw::auth_request::AuthRequest::send(&email).await {
@@ -475,17 +510,14 @@ pub async fn unlock_state(
                     desc.push_str(&hint);
                     // for when the dialog is on a screen that the user is
                     // not looking at. the unlock doesn't depend on it
-                    if let Some(sock) = sock {
-                        let message = format!(
+                    notify(
+                        sock.as_deref_mut(),
+                        format!(
                             "rbw is locked: type the master password, or \
                              {hint}"
-                        );
-                        let _ = sock
-                            .send(&rbw::protocol::Response::Notice {
-                                message,
-                            })
-                            .await;
-                    }
+                        ),
+                    )
+                    .await;
                     approval = Some(Box::pin(phone_unlock_keys(
                         request,
                         &protected_private_key,
@@ -503,7 +535,7 @@ pub async fn unlock_state(
                 // if we have set err_msg
                 Some(format!("{} (attempt {}/3)", err_msg.unwrap(), i))
             } else {
-                None
+                yubikey_err.take()
             };
             let answer = rbw::pinentry::getpin_unless(
                 &config_pinentry().await?,
@@ -570,6 +602,8 @@ pub async fn unlock_state(
                 Ok((keys, org_keys)) => {
                     store_touch_id(&keys).await;
                     unlock_success(state.clone(), keys, org_keys).await?;
+                    // before unlocked_by, which only counts for a moment
+                    set_up_yubikey(&state, environment, sock).await;
                     // the master password was just typed for this
                     // process: don't ask for it again for the one entry
                     // it goes on to read
@@ -676,6 +710,175 @@ async fn store_touch_id(keys: &rbw::locked::Keys) {
     .await;
     if let Err(e) = res {
         log::warn!("failed to set up touch id: {e:#}");
+    }
+}
+
+// None when it was not set up, is not plugged in, or the user would rather
+// type the master password
+async fn yubikey_unlock(
+    file: &std::path::Path,
+    desc: &str,
+    environment: &rbw::protocol::Environment,
+    sock: Option<&mut crate::sock::Sock>,
+    protected_private_key: &str,
+    protected_org_keys: &std::collections::HashMap<String, String>,
+) -> anyhow::Result<
+    Option<(
+        rbw::locked::Keys,
+        std::collections::HashMap<String, rbw::locked::Keys>,
+    )>,
+> {
+    let Some((key, sealed)) = crate::yubikey::find(file).await? else {
+        return Ok(None);
+    };
+    let Some(pin) = yubikey_pin(
+        &format!(
+            "{desc}\n\nType the PIN of your YubiKey, or cancel to use the \
+             master password"
+        ),
+        environment,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    key.check_pin(&pin).await?;
+    let Some(keys) = yubikey_touch(
+        desc,
+        "Use Master Password",
+        environment,
+        sock,
+        key.load(&sealed, &pin),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let org_keys = rbw::actions::unlock_org_keys(
+        &keys,
+        protected_private_key,
+        protected_org_keys,
+    )
+    .context("the stored key doesn't fit the vault")?;
+    Ok(Some((keys, org_keys)))
+}
+
+// call this only right after the master password unlocked the agent. a
+// failure is no reason to refuse the unlock
+async fn set_up_yubikey(
+    state: &tokio::sync::Mutex<crate::state::State>,
+    environment: &rbw::protocol::Environment,
+    mut sock: Option<&mut crate::sock::Sock>,
+) {
+    let keys = state.lock().await.priv_key.clone();
+    let Some(keys) = keys else {
+        return;
+    };
+    if let Err(e) =
+        store_yubikey(&keys, environment, sock.as_deref_mut()).await
+    {
+        log::warn!("failed to set up the yubikey: {e:#}");
+        notify(sock, format!("failed to set up the YubiKey: {e:#}")).await;
+    }
+}
+
+async fn store_yubikey(
+    keys: &rbw::locked::Keys,
+    environment: &rbw::protocol::Environment,
+    mut sock: Option<&mut crate::sock::Sock>,
+) -> anyhow::Result<()> {
+    let Some(file) = yubikey_file().await? else {
+        return Ok(());
+    };
+    // unlike with touch id, this takes a PIN and two touches: only once. a
+    // file that can't be read is replaced
+    if crate::yubikey::is_stored(&file, keys).unwrap_or(false) {
+        return Ok(());
+    }
+    let Some(key) = crate::yubikey::find_new().await? else {
+        return Err(anyhow::anyhow!("it is not plugged in"));
+    };
+    let desc = format!(
+        "Set up unlocking the vault '{}' with your YubiKey",
+        rbw::dirs::profile()
+    );
+    let pin = yubikey_pin(
+        &format!(
+            "{desc}\n\nType the PIN of your YubiKey. After that, it has to \
+             be touched twice"
+        ),
+        environment,
+    )
+    .await?
+    .context("cancelled")?;
+    key.check_pin(&pin).await?;
+    let credential = yubikey_touch(
+        &desc,
+        "Cancel",
+        environment,
+        sock.as_deref_mut(),
+        key.create(&pin),
+    )
+    .await?
+    .context("cancelled")?;
+    yubikey_touch(
+        &format!("{desc}\n\nOnce more"),
+        "Cancel",
+        environment,
+        sock,
+        key.store(&file, credential, &pin, keys),
+    )
+    .await?
+    .context("cancelled")
+}
+
+// None when cancelled
+async fn yubikey_pin(
+    desc: &str,
+    environment: &rbw::protocol::Environment,
+) -> anyhow::Result<Option<rbw::locked::Password>> {
+    match rbw::pinentry::getpin(
+        &config_pinentry().await?,
+        "YubiKey PIN",
+        desc,
+        None,
+        environment,
+        true,
+    )
+    .await
+    {
+        Ok(pin) => Ok(Some(pin)),
+        Err(rbw::error::Error::PinentryCancelled) => Ok(None),
+        Err(e) => Err(e).context("failed to read the PIN from pinentry"),
+    }
+}
+
+// the key only blinks, so this says what it waits for. None when cancelled
+async fn yubikey_touch<T>(
+    desc: &str,
+    button: &str,
+    environment: &rbw::protocol::Environment,
+    sock: Option<&mut crate::sock::Sock>,
+    touched: impl std::future::Future<Output = anyhow::Result<T>> + Send,
+) -> anyhow::Result<Option<T>> {
+    notify(sock, "touch your YubiKey, which is blinking".to_string()).await;
+    rbw::pinentry::message_until(
+        &config_pinentry().await?,
+        &format!("{desc}\n\nTouch your YubiKey, which is blinking"),
+        button,
+        environment,
+        touched,
+    )
+    .await
+    .transpose()
+}
+
+// for the terminal of whoever asked. nothing depends on it
+async fn notify(sock: Option<&mut crate::sock::Sock>, message: String) {
+    if let Some(sock) = sock {
+        let _ = sock
+            .send(&rbw::protocol::Response::Notice { message })
+            .await;
     }
 }
 
@@ -1360,6 +1563,16 @@ async fn touch_id_file() -> anyhow::Result<Option<std::path::PathBuf>> {
         .as_ref()
         .filter(|_| config.touch_id)
         .map(|email| rbw::dirs::touch_id_file(&config.server_name(), email)))
+}
+
+// None when unlocking with a yubikey is turned off
+async fn yubikey_file() -> anyhow::Result<Option<std::path::PathBuf>> {
+    let config = rbw::config::Config::load_async().await?;
+    Ok(config
+        .email
+        .as_ref()
+        .filter(|_| config.yubikey)
+        .map(|email| rbw::dirs::yubikey_file(&config.server_name(), email)))
 }
 
 async fn config_base_url() -> anyhow::Result<String> {

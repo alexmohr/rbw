@@ -1,12 +1,9 @@
 // Unlocks with a server that also plays the phone.
 
-use std::os::unix::fs::PermissionsExt as _;
-
 use axum::extract::{Path, Query, State};
 use rsa::pkcs8::DecodePublicKey as _;
 
-const EMAIL: &str = "test@example.com";
-const PASSWORD: &str = "hunter2";
+use crate::test_vault::{EMAIL, HANG};
 
 #[derive(Clone, Copy)]
 enum Phone {
@@ -67,19 +64,6 @@ async fn response(
     axum::Json(answer)
 }
 
-fn keys(byte: u8) -> rbw::locked::Keys {
-    let mut key = rbw::locked::Vec::new();
-    key.extend(std::iter::repeat_n(byte, 64));
-    rbw::locked::Keys::new(key)
-}
-
-fn encrypted(keys: &rbw::locked::Keys, plaintext: &[u8]) -> String {
-    rbw::cipherstring::CipherString::encrypt_symmetric(keys, plaintext)
-        .unwrap()
-        .to_string()
-}
-
-const HANG: &str = "while :; do sleep 0.1; done";
 const NO_SCREEN: &str = "echo 'ERR 83918950 Inappropriate ioctl for device'";
 const CANCEL: &str = "echo 'ERR 83886179 cancelled'";
 // after the phone has answered
@@ -159,8 +143,6 @@ async fn unlock(
     getpin: &str,
     unlocks: bool,
 ) -> String {
-    rbw::dirs::make_all().unwrap();
-
     let server = Shared::new(std::sync::Mutex::new(Server {
         phone,
         request: None,
@@ -178,74 +160,10 @@ async fn unlock(
         .with_state(server.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let pinentry = dir.join("pinentry");
-    let shown = dir.join("shown");
-    std::fs::write(
-        &pinentry,
-        format!(
-            "#!/bin/sh\ntrap 'echo stopped >>\"{shown}\"; exit' TERM\n\
-             echo OK\nwhile read -r line; do case $line in\n\
-             GETPIN*) {getpin};;\n\
-             *) printf '%s\\n' \"$line\" >>'{shown}'; echo OK;;\n\
-             esac; done\n",
-            shown = shown.display(),
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &pinentry,
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-
     let mut config = rbw::config::Config::new();
-    config.email = Some(EMAIL.to_string());
     config.base_url = Some(format!("http://{address}"));
-    config.pinentry = pinentry.to_str().unwrap().to_string();
     config.phone_unlock = true;
-    config.save().unwrap();
-    crate::test_home::assert_pinentry(&pinentry);
-
-    let mut password = rbw::locked::Vec::new();
-    password.extend(PASSWORD.bytes());
-    let identity = rbw::identity::Identity::new(
-        EMAIL,
-        &rbw::locked::Password::new(password),
-        rbw::api::KdfType::Pbkdf2,
-        5000,
-        None,
-        None,
-    )
-    .unwrap();
-    let mut db = rbw::db::Db::new();
-    db.kdf = Some(rbw::api::KdfType::Pbkdf2);
-    db.iterations = Some(5000);
-    db.protected_key = Some(encrypted(&identity.keys, &[1; 64]));
-    db.protected_private_key = Some(encrypted(&keys(1), b"unused"));
-    let name = config.server_name();
-    db.save(&name, EMAIL).unwrap();
-    let mut gate = crate::gate::Gate::default();
-    gate.logged_in();
-    gate.saw(&[]);
-    gate.ensure(&keys(1), &rbw::dirs::gate_index_file(&name, EMAIL))
-        .unwrap();
-
-    let hour = std::time::Duration::from_secs(3600);
-    let state =
-        std::sync::Arc::new(tokio::sync::Mutex::new(crate::state::State {
-            priv_key: None,
-            org_keys: None,
-            timeout: crate::timeout::Timeout::new().0,
-            timeout_duration: hour,
-            sync_timeout: crate::timeout::Timeout::new().0,
-            sync_timeout_duration: hour,
-            notifications_handler: crate::notifications::Handler::new(),
-            gate: crate::gate::Gate::default(),
-            ssh_approvals: vec![],
-            last_environment: rbw::protocol::Environment::default(),
-            #[cfg(feature = "clipboard")]
-            clipboard: None,
-        }));
+    let state = crate::test_vault::vault(dir, config, getpin);
     let res = crate::actions::unlock_state(
         state.clone(),
         &rbw::protocol::Environment::default(),
@@ -260,5 +178,5 @@ async fn unlock(
         state.priv_key.as_ref().map(|keys| keys.enc_key().to_vec()),
         unlocks.then(|| vec![1; 32])
     );
-    std::fs::read_to_string(&shown).unwrap()
+    crate::test_vault::shown(dir)
 }

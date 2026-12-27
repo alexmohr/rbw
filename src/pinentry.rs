@@ -43,7 +43,51 @@ pub async fn getpin_unless<T>(
     grab: bool,
     other: impl std::future::Future<Output = T> + Send,
 ) -> Result<Answer<T>> {
-    if !fits(desc) {
+    let mut commands = vec![
+        format!("SETPROMPT {}", escape(prompt)),
+        format!("SETDESC {}", escape(desc)),
+    ];
+    if let Some(err) = err {
+        commands.push(format!("SETERROR {}", escape(err)));
+    }
+    commands.push("GETPIN".to_string());
+    ask(pinentry, &commands, environment, grab, other).await
+}
+
+/// Shows a message until `other` is done. None when the user pressed the
+/// button, or closed it, before that.
+pub async fn message_until<T>(
+    pinentry: &str,
+    desc: &str,
+    button: &str,
+    environment: &crate::protocol::Environment,
+    other: impl std::future::Future<Output = T> + Send,
+) -> Option<T> {
+    let mut other = std::pin::pin!(other);
+    let commands = [
+        format!("SETDESC {}", escape(desc)),
+        format!("SETOK {}", escape(button)),
+        "CONFIRM --one-button".to_string(),
+    ];
+    match ask(pinentry, &commands, environment, false, other.as_mut()).await {
+        Ok(Answer::Other(other)) => Some(other),
+        Ok(Answer::Password(_)) | Err(Error::PinentryCancelled) => None,
+        // there may be no screen, or it is a script that only knows GETPIN
+        Err(e) => {
+            log::warn!("failed to show a message: {e}");
+            Some(other.await)
+        }
+    }
+}
+
+async fn ask<T>(
+    pinentry: &str,
+    commands: &[String],
+    environment: &crate::protocol::Environment,
+    grab: bool,
+    other: impl std::future::Future<Output = T> + Send,
+) -> Result<Answer<T>> {
+    if commands.iter().any(|command| command.len() > MAX_LINE) {
         return Err(Error::PinentryPromptTooLong);
     }
     let mut opts = tokio::process::Command::new(pinentry);
@@ -82,34 +126,17 @@ pub async fn getpin_unless<T>(
     // above
     let mut stdin = child.stdin.take().unwrap();
 
+    // pinentry also says OK when it starts
     let mut ncommands = 1;
-    stdin
-        .write_all(b"SETTITLE rbw\n")
-        .await
-        .map_err(|source| Error::WriteStdin { source })?;
-    ncommands += 1;
-    stdin
-        .write_all(format!("SETPROMPT {}\n", escape(prompt)).as_bytes())
-        .await
-        .map_err(|source| Error::WriteStdin { source })?;
-    ncommands += 1;
-    stdin
-        .write_all(format!("SETDESC {}\n", escape(desc)).as_bytes())
-        .await
-        .map_err(|source| Error::WriteStdin { source })?;
-    ncommands += 1;
-    if let Some(err) = err {
+    for command in std::iter::once("SETTITLE rbw")
+        .chain(commands.iter().map(String::as_str))
+    {
         stdin
-            .write_all(format!("SETERROR {}\n", escape(err)).as_bytes())
+            .write_all(format!("{command}\n").as_bytes())
             .await
             .map_err(|source| Error::WriteStdin { source })?;
         ncommands += 1;
     }
-    stdin
-        .write_all(b"GETPIN\n")
-        .await
-        .map_err(|source| Error::WriteStdin { source })?;
-    ncommands += 1;
     drop(stdin);
 
     let mut buf = crate::locked::Vec::new();

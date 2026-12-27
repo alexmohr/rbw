@@ -15,8 +15,13 @@ mod ssh_agent;
 mod state;
 #[cfg(test)]
 mod test_home;
+#[cfg(test)]
+mod test_vault;
 mod timeout;
 mod touch_id;
+mod yubikey;
+#[cfg(test)]
+mod yubikey_test;
 
 async fn tokio_main(
     startup_ack: Option<crate::daemon::StartupAck>,
