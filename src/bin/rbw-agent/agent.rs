@@ -188,6 +188,21 @@ async fn handle_request(
                 .await?;
             true
         }
+        rbw::protocol::Action::SetSshKeys { list, keys } => {
+            crate::actions::set_ssh_keys(
+                sock,
+                state.clone(),
+                &environment,
+                *list,
+                keys.clone(),
+            )
+            .await?;
+            true
+        }
+        rbw::protocol::Action::GetSshLimits => {
+            crate::actions::get_ssh_limits(sock, state.clone()).await?;
+            false
+        }
         rbw::protocol::Action::Quit => std::process::exit(0),
         rbw::protocol::Action::Version => {
             crate::actions::version(sock).await?;

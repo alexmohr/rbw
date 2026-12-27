@@ -22,7 +22,7 @@ pub const VERSION: u32 = {
 // `entry_key` in `Encrypt` would use the wrong key without an error, and one
 // that doesn't know `purpose` in `Unlock` would not show it. A client that
 // doesn't know `Notice` would take it for the answer.
-const REVISION: u32 = 3;
+const REVISION: u32 = 4;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Request {
@@ -172,6 +172,47 @@ impl Environment {
     }
 }
 
+// Which ssh keys the agent uses, by their sha256 fingerprints.
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq,
+)]
+pub struct SshLimits {
+    // unset is every key, empty is none
+    pub ssh_keys: Option<Vec<String>>,
+    // those that the user has to confirm every signature with
+    pub ssh_confirm_keys: Option<Vec<String>>,
+}
+
+impl SshLimits {
+    pub fn allows(&self, fingerprint: &str) -> bool {
+        self.ssh_keys
+            .as_ref()
+            .is_none_or(|keys| keys.iter().any(|key| key == fingerprint))
+    }
+
+    pub fn confirms(&self, fingerprint: &str) -> bool {
+        self.ssh_confirm_keys
+            .iter()
+            .flatten()
+            .any(|key| key == fingerprint)
+    }
+
+    pub fn get_mut(&mut self, list: SshList) -> &mut Option<Vec<String>> {
+        match list {
+            SshList::Allowed => &mut self.ssh_keys,
+            SshList::Confirmed => &mut self.ssh_confirm_keys,
+        }
+    }
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq,
+)]
+pub enum SshList {
+    Allowed,
+    Confirmed,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Action {
@@ -198,6 +239,11 @@ pub enum Action {
     ClipboardStore {
         text: String,
     },
+    SetSshKeys {
+        list: SshList,
+        keys: Option<Vec<String>>,
+    },
+    GetSshLimits,
     Quit,
     Version,
 }
@@ -212,4 +258,5 @@ pub enum Response {
     Decrypt { plaintext: String },
     Encrypt { cipherstring: String },
     Version { version: u32 },
+    SshLimits { limits: SshLimits },
 }

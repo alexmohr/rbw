@@ -17,11 +17,11 @@
   another device unlock the agent. See "Unlocking with your phone" in the
   README.
 * `rbw config set ssh_keys <fingerprints>` limits which ssh keys the ssh agent
-  lists and signs with on this computer. It can also be pinned in
-  `/etc/rbw/policy.json`. See "SSH Agent" in the README.
+  lists and signs with on this computer. Changing it needs the master password.
+  See "SSH Agent" in the README.
 * `rbw config set ssh_confirm_keys <fingerprints>` makes the ssh agent ask for
   a fingerprint or the master password before every signature with these keys.
-  It can be pinned too.
+  Changing it needs the master password too.
 
 ## Changed
 

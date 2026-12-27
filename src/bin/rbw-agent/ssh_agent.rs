@@ -200,8 +200,16 @@ mod test {
     const CANCEL: &str = "ERR 83886179 cancelled";
 
     fn keys() -> rbw::locked::Keys {
+        repeated(1)
+    }
+
+    fn other_keys() -> rbw::locked::Keys {
+        repeated(2)
+    }
+
+    fn repeated(byte: u8) -> rbw::locked::Keys {
         let mut key = rbw::locked::Vec::new();
-        key.extend(std::iter::repeat_n(1, 64));
+        key.extend(std::iter::repeat_n(byte, 64));
         rbw::locked::Keys::new(key)
     }
 
@@ -213,6 +221,21 @@ mod test {
         rbw::cipherstring::CipherString::encrypt_symmetric(keys, plaintext)
             .unwrap()
             .to_string()
+    }
+
+    fn keys_from(text: &str) -> rbw::locked::Keys {
+        let mut typed = rbw::locked::Vec::new();
+        typed.extend(text.bytes());
+        rbw::identity::Identity::new(
+            EMAIL,
+            &rbw::locked::Password::new(typed),
+            rbw::api::KdfType::Pbkdf2,
+            5000,
+            None,
+            None,
+        )
+        .unwrap()
+        .keys
     }
 
     fn string(s: &str) -> Vec<u8> {
@@ -267,10 +290,38 @@ mod test {
                 .map_or(0, |prompts| prompts.lines().count())
         }
 
+        fn answers(&self, answer: &str) {
+            std::fs::write(&self.answer, answer).unwrap();
+        }
+
+        async fn set(
+            &self,
+            list: rbw::protocol::SshList,
+            keys: Option<Vec<String>>,
+        ) -> anyhow::Result<()> {
+            crate::actions::change_ssh_keys(
+                &self.state,
+                &rbw::protocol::Environment::default(),
+                None,
+                list,
+                keys,
+            )
+            .await
+        }
+
         fn last_prompt(&self) -> String {
             let prompts = std::fs::read_to_string(&self.prompts).unwrap();
             prompts.lines().last().unwrap().to_string()
         }
+    }
+
+    fn typed(text: &str) -> String {
+        format!("D {text}\nOK")
+    }
+
+    fn fingerprint(key: &ssh_agent_lib::ssh_key::PublicKey) -> String {
+        key.fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
+            .to_string()
     }
 
     // an unlocked agent with an ssh key for each name, whose public key is in
@@ -347,21 +398,11 @@ mod test {
             });
         }
 
-        let mut password = rbw::locked::Vec::new();
-        password.extend(PASSWORD.bytes());
-        let identity = rbw::identity::Identity::new(
-            EMAIL,
-            &rbw::locked::Password::new(password),
-            rbw::api::KdfType::Pbkdf2,
-            5000,
-            None,
-            None,
-        )
-        .unwrap();
         let mut db = rbw::db::Db::new();
         db.kdf = Some(rbw::api::KdfType::Pbkdf2);
         db.iterations = Some(5000);
-        db.protected_key = Some(encrypted_with(&identity.keys, &[1; 64]));
+        db.protected_key =
+            Some(encrypted_with(&keys_from(PASSWORD), &[1; 64]));
         db.protected_private_key = Some(encrypted("unused"));
         db.entries = entries;
         let server = rbw::config::Config::load().unwrap().server_name();
@@ -478,10 +519,7 @@ mod test {
                 .parse::<ssh_agent_lib::ssh_key::PublicKey>()
                 .unwrap()
         });
-        let fingerprint = ours
-            .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
-            .to_string();
-        let missing = format!("SHA256:{}", "A".repeat(43));
+        setup.answers(&typed(PASSWORD));
         let mut session = super::SshSession {
             state: setup.state.clone(),
             peer: None,
@@ -489,13 +527,13 @@ mod test {
 
         for (ssh_keys, allowed) in [
             (None, vec![&ours, &other]),
-            (Some(vec![fingerprint.clone()]), vec![&ours]),
-            (Some(vec![missing, fingerprint]), vec![&ours]),
+            (Some(vec![fingerprint(&ours)]), vec![&ours]),
             (Some(vec![]), vec![]),
         ] {
-            let mut config = rbw::config::Config::load_unpinned().unwrap();
-            config.ssh_keys = ssh_keys;
-            config.save().unwrap();
+            setup
+                .set(rbw::protocol::SshList::Allowed, ssh_keys)
+                .await
+                .unwrap();
 
             let listed: Vec<_> = session
                 .request_identities()
@@ -521,6 +559,7 @@ mod test {
         }
 
         // a key that is refused anyway is not worth a prompt
+        let asked = setup.asked();
         setup.state.lock().await.clear();
         assert_eq!(session.request_identities().await.unwrap().len(), 0);
         session
@@ -531,7 +570,93 @@ mod test {
             })
             .await
             .unwrap_err();
+        assert_eq!(setup.asked(), asked);
+    }
+
+    #[test]
+    fn only_the_master_password_changes_the_lists() {
+        crate::test_home::run(
+            "ssh_agent::test::only_the_master_password_changes_the_lists",
+            change_lists,
+        );
+    }
+
+    #[tokio::main]
+    async fn change_lists(dir: &std::path::Path) {
+        use rbw::protocol::SshList::{Allowed, Confirmed};
+
+        let setup = setup(dir, &["ours"]);
+        let ours = fingerprint(
+            &std::fs::read_to_string(dir.join("ours.pub"))
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        let limits = || async {
+            setup.state.lock().await.gate.ssh_limits().cloned().unwrap()
+        };
+        let file = rbw::dirs::gate_index_file(
+            &rbw::config::Config::load().unwrap().server_name(),
+            EMAIL,
+        );
+
+        // a typo is an error, and not worth a prompt
+        let missing = format!("SHA256:{}", "A".repeat(43));
+        setup.set(Confirmed, Some(vec![missing])).await.unwrap_err();
         assert_eq!(setup.asked(), 0);
+
+        for answer in [CANCEL.to_string(), typed("wrong")] {
+            setup.answers(&answer);
+            setup
+                .set(Confirmed, Some(vec![ours.clone()]))
+                .await
+                .unwrap_err();
+            assert_eq!(limits().await, rbw::protocol::SshLimits::default());
+        }
+        assert_eq!(setup.asked(), 4);
+
+        setup.answers(&typed(PASSWORD));
+        for (list, asked) in [(Confirmed, 5), (Allowed, 6), (Allowed, 6)] {
+            setup.set(list, Some(vec![ours.clone()])).await.unwrap();
+            assert_eq!(setup.asked(), asked);
+        }
+        let prompt = setup.last_prompt();
+        assert!(prompt.contains(&format!("\"ours\" {ours}")), "{prompt}");
+        let set = limits().await;
+        assert!(set.allows(&ours) && set.confirms(&ours));
+
+        // a local copy of the vault that was made to fit another password
+        // doesn't help
+        let server = rbw::config::Config::load().unwrap().server_name();
+        let real = rbw::db::Db::load(&server, EMAIL).unwrap();
+        let mut forged = rbw::db::Db::load(&server, EMAIL).unwrap();
+        forged.protected_key =
+            Some(encrypted_with(&keys_from("forged"), &[2; 64]));
+        forged.protected_private_key =
+            Some(encrypted_with(&other_keys(), b"unused"));
+        forged.save(&server, EMAIL).unwrap();
+        setup.answers(&typed("forged"));
+        let err = setup.set(Confirmed, None).await.unwrap_err();
+        assert!(err.to_string().contains("vault key"), "{err:#}");
+        assert_eq!(limits().await, set);
+        real.save(&server, EMAIL).unwrap();
+
+        // kept over a restart and a login, but not when changed by hand
+        for login in [false, true] {
+            let mut gate = crate::gate::Gate::default();
+            if login {
+                gate.logged_in();
+            }
+            gate.ensure(&keys(), &file).unwrap();
+            assert_eq!(gate.ssh_limits(), Some(&set));
+        }
+        let record = std::fs::read_to_string(&file).unwrap();
+        let changed = record.replace(&ours, "");
+        assert_ne!(record, changed);
+        std::fs::write(&file, changed).unwrap();
+        crate::gate::Gate::default()
+            .ensure(&keys(), &file)
+            .unwrap_err();
     }
 
     #[test]
@@ -553,11 +678,16 @@ mod test {
                 .parse::<ssh_agent_lib::ssh_key::PublicKey>()
                 .unwrap()
         });
-        let mut config = rbw::config::Config::load_unpinned().unwrap();
-        config.ssh_confirm_keys = Some(vec![admin
-            .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
-            .to_string()]);
-        config.save().unwrap();
+        setup.answers(&typed(PASSWORD));
+        setup
+            .set(
+                rbw::protocol::SshList::Confirmed,
+                Some(vec![fingerprint(&admin)]),
+            )
+            .await
+            .unwrap();
+        std::fs::remove_file(&setup.prompts).unwrap();
+        setup.answers(CANCEL);
         let mut session = super::SshSession {
             state: setup.state.clone(),
             peer: None,
@@ -584,12 +714,11 @@ mod test {
             "{prompt}"
         );
 
-        std::fs::write(&setup.answer, "D wrong\nOK").unwrap();
+        setup.answers(&typed("wrong"));
         session.sign(request(&admin)).await.unwrap_err();
         assert_eq!(setup.asked(), 4);
 
-        let typed = format!("D {PASSWORD}\nOK");
-        std::fs::write(&setup.answer, &typed).unwrap();
+        setup.answers(&typed(PASSWORD));
         for asked in [5, 6] {
             session.sign(request(&admin)).await.unwrap();
             assert_eq!(setup.asked(), asked);
@@ -606,7 +735,7 @@ mod test {
         setup.state.lock().await.clear();
         session.sign(request(&daily)).await.unwrap();
         assert_eq!(setup.asked(), 9);
-        std::fs::write(&setup.answer, CANCEL).unwrap();
+        setup.answers(CANCEL);
         session.sign(request(&admin)).await.unwrap_err();
         assert_eq!(setup.asked(), 10);
     }
