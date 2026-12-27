@@ -195,8 +195,10 @@ unlock until you run `rbw purge` and `rbw login` again; this is also needed
 once after upgrading from a version without this feature.
 
 What this does not protect against: something running as you can replace the
-`rbw-agent` binary, the `pinentry` program or the agent's socket, or show a
-prompt of its own. It can also read the access token from the cache directory
+agent's socket, or show a prompt of its own. It can also replace the
+`rbw-agent` binary and the `pinentry` program, unless both are installed where
+only root can write to them: see "Fixed path of the agent" and "Pinning
+settings" below. It can also read the access token from the cache directory
 and use it to change what is stored on the server, including turning off
 master password reprompt for an entry. The process names in the prompt are
 hints, not a proof, and so is what the prompt says the request is for: it is
@@ -218,6 +220,23 @@ work. The file is optional, and so are all keys:
 
 The keys are `base_url`, `identity_url`, `ui_url`, `notifications_url` and
 `pinentry`. When set, they replace the values from `rbw config`.
+
+### Fixed path of the agent
+
+`rbw` starts the program that `RBW_AGENT` names, or else the first `rbw-agent`
+in `PATH`. Both are controlled by anything running as you. For an installation
+that only root can write to, set the absolute path when building:
+
+```sh
+RBW_AGENT_PATH=/usr/local/bin/rbw-agent cargo build --release --locked
+```
+
+Such an `rbw` starts exactly this program and ignores `RBW_AGENT` and `PATH`.
+It only helps if you also run that `rbw`, and not another one that comes first
+in your `PATH`, and if `pinentry` is pinned to a root-owned program. It does
+not stop an agent that something else has already started on the socket. On
+Linux, `pinentry` gets the environment of `rbw-agent`, so something like
+`LD_PRELOAD` still reaches a dynamically linked `pinentry`.
 
 ### Profiles
 

@@ -1,4 +1,4 @@
-use std::{io::Write as _, os::unix::ffi::OsStrExt as _};
+use std::io::Write as _;
 
 use anyhow::Context as _;
 use is_terminal::IsTerminal as _;
@@ -2349,11 +2349,30 @@ fn ensure_agent() -> anyhow::Result<()> {
     Ok(())
 }
 
+// set for installations in a root-owned directory, where RBW_AGENT and PATH
+// must not be able to choose the program that sees the master password
+const FIXED_AGENT_PATH: Option<&str> = option_env!("RBW_AGENT_PATH");
+
+const _: () = if let Some(path) = FIXED_AGENT_PATH {
+    assert!(
+        !path.is_empty() && path.as_bytes()[0] == b'/',
+        "RBW_AGENT_PATH must be an absolute path"
+    );
+};
+
+fn agent_path(
+    fixed: Option<&str>,
+    from_env: Option<std::ffi::OsString>,
+) -> std::ffi::OsString {
+    fixed.map_or_else(
+        || from_env.unwrap_or_else(|| "rbw-agent".into()),
+        Into::into,
+    )
+}
+
 fn run_agent() -> anyhow::Result<()> {
-    let agent_path = std::env::var_os("RBW_AGENT");
-    let agent_path = agent_path
-        .as_deref()
-        .unwrap_or_else(|| std::ffi::OsStr::from_bytes(b"rbw-agent"));
+    let agent_path =
+        agent_path(FIXED_AGENT_PATH, std::env::var_os("RBW_AGENT"));
     let status = std::process::Command::new(agent_path)
         .status()
         .context("failed to run rbw-agent")?;
@@ -3223,6 +3242,25 @@ fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn agent_path_from_environment() {
+        assert_eq!(agent_path(None, None), "rbw-agent");
+        assert_eq!(
+            agent_path(None, Some("/tmp/rbw-agent".into())),
+            "/tmp/rbw-agent"
+        );
+    }
+
+    #[test]
+    fn fixed_agent_path_ignores_environment() {
+        let fixed = "/usr/local/bin/rbw-agent";
+        assert_eq!(agent_path(Some(fixed), None), fixed);
+        assert_eq!(
+            agent_path(Some(fixed), Some("/tmp/rbw-agent".into())),
+            fixed
+        );
+    }
 
     #[test]
     fn parses_ssh_keys() {
