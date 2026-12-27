@@ -1285,6 +1285,9 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
                 .context("failed to parse value for phone_unlock")?;
         }
         "ssh_keys" => config.ssh_keys = Some(parse_ssh_keys(value)?),
+        "ssh_confirm_keys" => {
+            config.ssh_confirm_keys = Some(parse_ssh_keys(value)?);
+        }
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -1338,6 +1341,7 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         "touch_id" => config.touch_id = false,
         "phone_unlock" => config.phone_unlock = false,
         "ssh_keys" => config.ssh_keys = None,
+        "ssh_confirm_keys" => config.ssh_confirm_keys = None,
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;

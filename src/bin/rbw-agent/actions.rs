@@ -380,13 +380,16 @@ async fn login_success(
     Ok(())
 }
 
+// whether the user unlocked it for this request with a fingerprint or the
+// master password. an approval on the phone doesn't count: the app can't show
+// what it is for
 pub async fn unlock_state(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
     peer: Option<crate::sock::Peer>,
     purpose: Option<&str>,
     sock: Option<&mut crate::sock::Sock>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     if state.lock().await.needs_unlock() {
         let db = load_db().await?;
 
@@ -434,7 +437,7 @@ pub async fn unlock_state(
             let guard = PROMPT.lock().await;
             // the dialog we waited behind may have unlocked it
             if !state.lock().await.needs_unlock() {
-                return Ok(());
+                return Ok(false);
             }
             Some(guard)
         } else {
@@ -453,7 +456,8 @@ pub async fn unlock_state(
                 // not noted as unlocked_by: a fingerprint doesn't stand in
                 // for the master password of an entry with reprompt
                 Ok(Some((keys, org_keys))) => {
-                    return unlock_success(state, keys, org_keys).await;
+                    unlock_success(state, keys, org_keys).await?;
+                    return Ok(true);
                 }
                 Ok(None) => {}
                 // cancelled, changed fingerprints, closed lid, a new vault
@@ -548,7 +552,8 @@ pub async fn unlock_state(
                 // like a fingerprint, this doesn't stand in for the master
                 // password of an entry with reprompt
                 rbw::pinentry::Answer::Other((keys, org_keys)) => {
-                    return unlock_success(state, keys, org_keys).await;
+                    unlock_success(state, keys, org_keys).await?;
+                    return Ok(false);
                 }
             };
             match rbw::actions::unlock(
@@ -571,7 +576,7 @@ pub async fn unlock_state(
                     if let Some(peer) = peer {
                         state.lock().await.gate.unlocked_by(peer);
                     }
-                    break;
+                    return Ok(true);
                 }
                 Err(rbw::error::Error::IncorrectPassword { message }) => {
                     if i == 3 {
@@ -587,7 +592,7 @@ pub async fn unlock_state(
         }
     }
 
-    Ok(())
+    Ok(false)
 }
 
 fn phone_hint(phrase: &str) -> String {
@@ -1035,6 +1040,63 @@ async fn authenticate(
     .await
 }
 
+// Asks for every signature, so there is nothing to remember. A plain yes or no
+// could be answered by something else running as the user.
+async fn confirm_signature(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    peer: Option<crate::sock::Peer>,
+    what: &str,
+) -> anyhow::Result<()> {
+    let _prompt = PROMPT.lock().await;
+    let requester = Requester::of(peer);
+    let reason = format!(
+        "{what}\n\nAsked for by: {}{}",
+        requester.name,
+        requester.started_by()
+    );
+    // nobody is there to touch the sensor of a remote machine
+    if !crate::process::is_remote(&requester.chain) {
+        match touch_id_confirm(state, &reason).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => log::warn!("failed to confirm with touch id: {e:#}"),
+        }
+    }
+    master_password_reprompt(
+        environment,
+        &format!("Type the master password to {reason}"),
+    )
+    .await
+}
+
+// false when touch id is not set up
+async fn touch_id_confirm(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    let Some(file) = touch_id_file().await? else {
+        return Ok(false);
+    };
+    let reason = reason.to_string();
+    let Some(keys) = tokio::task::spawn_blocking(move || {
+        crate::touch_id::load(&file, &reason)
+    })
+    .await??
+    else {
+        return Ok(false);
+    };
+    // the user can write to the file, and an enclave key that needs no
+    // fingerprint is easy to make. only the real file has the vault key
+    let state = state.lock().await;
+    if !state.priv_key.as_ref().is_some_and(|ours| {
+        ours.enc_key() == keys.enc_key() && ours.mac_key() == keys.mac_key()
+    }) {
+        return Err(anyhow::anyhow!("the stored key is not the vault key"));
+    }
+    Ok(true)
+}
+
 async fn master_password_reprompt(
     environment: &rbw::protocol::Environment,
     desc: &str,
@@ -1380,9 +1442,16 @@ pub async fn get_ssh_public_keys(
     }
 
     let in_vault: Vec<_> = pubkeys.iter().map(ssh_fingerprint).collect();
-    for key in config.ssh_keys.iter().flatten() {
-        if !in_vault.contains(key) {
-            log::warn!("no ssh key in the vault matches {key} in ssh_keys");
+    for (setting, keys) in [
+        ("ssh_keys", &config.ssh_keys),
+        ("ssh_confirm_keys", &config.ssh_confirm_keys),
+    ] {
+        for key in keys.iter().flatten() {
+            if !in_vault.contains(key) {
+                log::warn!(
+                    "no ssh key in the vault matches {key} in {setting}"
+                );
+            }
         }
     }
     pubkeys.retain(|key| config.allows_ssh_key(&ssh_fingerprint(key)));
@@ -1394,13 +1463,13 @@ pub async fn find_ssh_private_key(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     peer: Option<crate::sock::Peer>,
     request_public_key: ssh_agent_lib::ssh_key::PublicKey,
+    // what the signature is for, to finish "sign with the key ..."
+    used_for: &str,
 ) -> anyhow::Result<ssh_agent_lib::ssh_key::PrivateKey> {
     let fingerprint = ssh_fingerprint(&request_public_key);
     // clients can ask for a signature with a key that was not listed
-    if !rbw::config::Config::load_async()
-        .await?
-        .allows_ssh_key(&fingerprint)
-    {
+    let config = rbw::config::Config::load_async().await?;
+    if !config.allows_ssh_key(&fingerprint) {
         log::warn!(
             "refused to sign with {fingerprint}, which is not in ssh_keys"
         );
@@ -1414,9 +1483,10 @@ pub async fn find_ssh_private_key(
         state.set_timeout();
         state.last_environment().clone()
     };
-    let purpose = format!("sign with the ssh key {fingerprint}");
-    unlock_state(state.clone(), &environment, peer, Some(&purpose), None)
-        .await?;
+    let purpose = format!("sign with the ssh key {fingerprint} {used_for}");
+    let confirmed =
+        unlock_state(state.clone(), &environment, peer, Some(&purpose), None)
+            .await?;
 
     let request_bytes = request_public_key.to_bytes();
 
@@ -1454,6 +1524,27 @@ pub async fn find_ssh_private_key(
                     private_key.as_ref().ok_or_else(|| {
                         anyhow::anyhow!("Matching entry has no private key")
                     })?;
+
+                if config.confirms_ssh_key(&fingerprint) && !confirmed {
+                    let name = decrypt_cipher(
+                        state.clone(),
+                        &environment,
+                        peer,
+                        &entry.name,
+                        entry.key.as_deref(),
+                        entry.org_id.as_deref(),
+                        crate::gate::Use::Release,
+                    )
+                    .await?;
+                    let what = format!(
+                        "sign with the ssh key \"{}\" {}",
+                        printable(&name, 60),
+                        printable(used_for, 60)
+                    );
+                    confirm_signature(&state, &environment, peer, &what)
+                        .await
+                        .context("the signature was not confirmed")?;
+                }
 
                 let private_key_plaintext = decrypt_cipher(
                     state.clone(),
