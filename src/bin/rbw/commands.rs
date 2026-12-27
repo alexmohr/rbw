@@ -1284,6 +1284,7 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
                 .parse()
                 .context("failed to parse value for phone_unlock")?;
         }
+        "ssh_keys" => config.ssh_keys = Some(parse_ssh_keys(value)?),
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -1299,6 +1300,24 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_ssh_keys(value: &str) -> anyhow::Result<Vec<String>> {
+    value
+        .split([',', ' '])
+        .filter(|key| !key.is_empty())
+        .map(|key| {
+            key.parse::<ssh_agent_lib::ssh_key::Fingerprint>()
+                .ok()
+                .filter(|fingerprint| fingerprint.is_sha256())
+                .map(|fingerprint| fingerprint.to_string())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "not the SHA256 fingerprint of an ssh key: {key}"
+                    )
+                })
+        })
+        .collect()
 }
 
 pub fn config_unset(key: &str) -> anyhow::Result<()> {
@@ -1318,6 +1337,7 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         "pinentry" => config.pinentry = rbw::config::default_pinentry(),
         "touch_id" => config.touch_id = false,
         "phone_unlock" => config.phone_unlock = false,
+        "ssh_keys" => config.ssh_keys = None,
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -3166,6 +3186,21 @@ fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn parses_ssh_keys() {
+        let [a, b] = ["A", "B"].map(|c| format!("SHA256:{}A", c.repeat(42)));
+        assert_eq!(parse_ssh_keys("").unwrap(), [""; 0]);
+        assert_eq!(parse_ssh_keys(&a).unwrap(), [a.as_str()]);
+        assert_eq!(
+            parse_ssh_keys(&format!("{a}, {b}")).unwrap(),
+            [a.as_str(), b.as_str()]
+        );
+        let sha512 = format!("SHA512:{}", "A".repeat(86));
+        for invalid in ["laptop", "SHA256:AAAA", sha512.as_str()] {
+            parse_ssh_keys(&format!("{a},{invalid}")).unwrap_err();
+        }
+    }
 
     fn ssh_keygen(args: &[&str]) -> (String, String) {
         let dir = tempfile::tempdir().unwrap();

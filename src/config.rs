@@ -22,6 +22,9 @@ pub struct Config {
     pub touch_id: bool,
     #[serde(default)]
     pub phone_unlock: bool,
+    // sha256 fingerprints of the only keys that the ssh agent may use. unset
+    // is every key, empty is none
+    pub ssh_keys: Option<Vec<String>>,
     pub client_cert_path: Option<std::path::PathBuf>,
     // backcompat, no longer generated in new configs
     #[serde(skip_serializing)]
@@ -42,6 +45,7 @@ impl Default for Config {
             pinentry: default_pinentry(),
             touch_id: false,
             phone_unlock: false,
+            ssh_keys: None,
             client_cert_path: None,
             device_id: None,
         }
@@ -75,8 +79,11 @@ impl Config {
         Self::load_unpinned_async().await?.pinned()
     }
 
-    fn pinned(mut self) -> Result<Self> {
-        let policy = crate::policy::Policy::load()?;
+    fn pinned(self) -> Result<Self> {
+        Ok(self.with_policy(crate::policy::Policy::load()?))
+    }
+
+    fn with_policy(mut self, policy: crate::policy::Policy) -> Self {
         if policy.base_url.is_some() {
             self.base_url = policy.base_url;
             // derived from the pinned base url unless pinned themselves
@@ -96,7 +103,10 @@ impl Config {
         if let Some(pinentry) = policy.pinentry {
             self.pinentry = pinentry;
         }
-        Ok(self)
+        if policy.ssh_keys.is_some() {
+            self.ssh_keys = policy.ssh_keys;
+        }
+        self
     }
 
     // the config file as it is on disk
@@ -250,6 +260,12 @@ impl Config {
         self.client_cert_path.as_deref()
     }
 
+    pub fn allows_ssh_key(&self, fingerprint: &str) -> bool {
+        self.ssh_keys
+            .as_ref()
+            .is_none_or(|keys| keys.iter().any(|key| key == fingerprint))
+    }
+
     pub fn server_name(&self) -> String {
         self.base_url
             .clone()
@@ -286,5 +302,42 @@ pub async fn device_id(config: &Config) -> Result<String> {
             }
         })?;
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn with_ssh_keys(config: &str, policy: &str) -> Config {
+        serde_json::from_str::<Config>(config)
+            .unwrap()
+            .with_policy(serde_json::from_str(policy).unwrap())
+    }
+
+    #[test]
+    fn limits_ssh_keys() {
+        let config = with_ssh_keys("{}", "{}");
+        assert!(config.allows_ssh_key("SHA256:a"));
+
+        let config = with_ssh_keys(r#"{"ssh_keys":["SHA256:a"]}"#, "{}");
+        assert!(config.allows_ssh_key("SHA256:a"));
+        assert!(!config.allows_ssh_key("SHA256:b"));
+
+        let config = with_ssh_keys(r#"{"ssh_keys":[]}"#, "{}");
+        assert!(!config.allows_ssh_key("SHA256:a"));
+    }
+
+    #[test]
+    fn policy_replaces_ssh_keys() {
+        for config in ["{}", r#"{"ssh_keys":["SHA256:b"]}"#] {
+            let config =
+                with_ssh_keys(config, r#"{"ssh_keys":["SHA256:a"]}"#);
+            assert!(config.allows_ssh_key("SHA256:a"));
+            assert!(!config.allows_ssh_key("SHA256:b"));
+        }
+
+        let config = with_ssh_keys("{}", r#"{"ssh_keys":[]}"#);
+        assert!(!config.allows_ssh_key("SHA256:a"));
     }
 }

@@ -16,6 +16,9 @@
 * `rbw config set phone_unlock true` lets an approval in the Bitwarden app on
   another device unlock the agent. See "Unlocking with your phone" in the
   README.
+* `rbw config set ssh_keys <fingerprints>` limits which ssh keys the ssh agent
+  lists and signs with on this computer. It can also be pinned in
+  `/etc/rbw/policy.json`. See "SSH Agent" in the README.
 
 ## Changed
 

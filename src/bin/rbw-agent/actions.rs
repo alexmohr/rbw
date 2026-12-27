@@ -1326,10 +1326,19 @@ pub async fn subscribe_to_notifications(
         .map_or_else(|| Ok(()), |err| Err(anyhow::anyhow!(err.to_string())))
 }
 
+fn ssh_fingerprint(key: &ssh_agent_lib::ssh_key::PublicKey) -> String {
+    key.fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
+        .to_string()
+}
+
 pub async fn get_ssh_public_keys(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     peer: Option<crate::sock::Peer>,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Vec<ssh_agent_lib::ssh_key::PublicKey>> {
+    let config = rbw::config::Config::load_async().await?;
+    if config.ssh_keys.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(vec![]);
+    }
     let environment = {
         let state = state.lock().await;
         state.set_timeout();
@@ -1364,9 +1373,19 @@ pub async fn get_ssh_public_keys(
             )
             .await?;
 
-            pubkeys.push(plaintext);
+            pubkeys.push(
+                plaintext.parse::<ssh_agent_lib::ssh_key::PublicKey>()?,
+            );
         }
     }
+
+    let in_vault: Vec<_> = pubkeys.iter().map(ssh_fingerprint).collect();
+    for key in config.ssh_keys.iter().flatten() {
+        if !in_vault.contains(key) {
+            log::warn!("no ssh key in the vault matches {key} in ssh_keys");
+        }
+    }
+    pubkeys.retain(|key| config.allows_ssh_key(&ssh_fingerprint(key)));
 
     Ok(pubkeys)
 }
@@ -1376,16 +1395,26 @@ pub async fn find_ssh_private_key(
     peer: Option<crate::sock::Peer>,
     request_public_key: ssh_agent_lib::ssh_key::PublicKey,
 ) -> anyhow::Result<ssh_agent_lib::ssh_key::PrivateKey> {
+    let fingerprint = ssh_fingerprint(&request_public_key);
+    // clients can ask for a signature with a key that was not listed
+    if !rbw::config::Config::load_async()
+        .await?
+        .allows_ssh_key(&fingerprint)
+    {
+        log::warn!(
+            "refused to sign with {fingerprint}, which is not in ssh_keys"
+        );
+        return Err(anyhow::anyhow!(
+            "the ssh key {fingerprint} is not in ssh_keys"
+        ));
+    }
+
     let environment = {
         let state = state.lock().await;
         state.set_timeout();
         state.last_environment().clone()
     };
-    let purpose = format!(
-        "sign with the ssh key {}",
-        request_public_key
-            .fingerprint(ssh_agent_lib::ssh_key::HashAlg::Sha256)
-    );
+    let purpose = format!("sign with the ssh key {fingerprint}");
     unlock_state(state.clone(), &environment, peer, Some(&purpose), None)
         .await?;
 
