@@ -22,6 +22,8 @@
 * `rbw config set ssh_confirm_keys <fingerprints>` makes the ssh agent ask for
   a fingerprint or the master password before every signature with these keys.
   Changing it needs the master password too.
+* Builds with `RBW_AGENT_PATH` set always start the agent at that path and
+  ignore `RBW_AGENT` and `PATH`. See "Fixed path of the agent" in the README.
 
 ## Changed
 
