@@ -1,0 +1,85 @@
+name: release
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  pull_request:
+    paths:
+      - .github/workflows/release.yaml
+      - .github/release/**
+  workflow_dispatch: {}
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+  # where the README says to install the binaries
+  RBW_AGENT_PATH: /usr/local/bin/rbw-agent
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/release/linux.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rbw-linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+  macos:
+    # cross compiles for arm64, see build-macos in tests.yaml
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/release/macos.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rbw-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+  checksums:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rbw-*
+          merge-multiple: true
+          path: dist
+      - run: sha256sum -- *.tar.gz > SHA256SUMS
+        working-directory: dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rbw-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+  draft-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: checksums
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rbw-*
+          merge-multiple: true
+          path: dist
+      - run: sha256sum --check SHA256SUMS
+        working-directory: dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - run: >-
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --draft --verify-tag --title "$GITHUB_REF_NAME"
+          --notes "See CHANGELOG.md."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
