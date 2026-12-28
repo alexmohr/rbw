@@ -17,7 +17,7 @@ const LIFETIME: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const PHRASE_WORDS: usize = 5;
 
 pub struct AuthRequest {
-    private_key: rsa::RsaPrivateKey,
+    private_key: rsa::PrivateKey,
     id: String,
     access_code: String,
     phrase: String,
@@ -28,7 +28,7 @@ impl AuthRequest {
     pub async fn send(email: &str) -> Result<Self> {
         // takes long enough to not do it on the runtime
         let private_key = tokio::task::spawn_blocking(|| {
-            rsa::RsaPrivateKey::new(&mut rand_8::rngs::OsRng, 2048)
+            rsa::PrivateKey::new(&mut getrandom::SysRng, 2048)
         })
         .await
         .map_err(|_| Error::AuthRequestKey)?
@@ -79,7 +79,7 @@ impl AuthRequest {
 
 fn decrypt_key(
     key: &str,
-    private_key: &rsa::RsaPrivateKey,
+    private_key: &rsa::PrivateKey,
 ) -> Result<crate::locked::Keys> {
     let key = crate::cipherstring::CipherString::new(key)?
         .decrypt_locked_rsa(private_key)?;
@@ -134,14 +134,13 @@ mod test {
 
     #[test]
     fn decrypts_only_keys_that_fit() {
-        let mut rng = rand_8::rngs::OsRng;
-        let private_key = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let mut rng = getrandom::SysRng;
+        let private_key = rsa::PrivateKey::new(&mut rng, 1024).unwrap();
         let mut encrypted = |len: usize| {
             let data = private_key
                 .to_public_key()
-                .encrypt(
+                .oaep_encrypt_with_rng::<sha1::Sha1, _>(
                     &mut rng,
-                    rsa::Oaep::new::<sha1::Sha1>(),
                     &vec![7; len],
                 )
                 .unwrap();
