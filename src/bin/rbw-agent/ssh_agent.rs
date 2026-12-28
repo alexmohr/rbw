@@ -94,6 +94,7 @@ impl ssh_agent_lib::agent::Session for SshSession {
             pubkey,
             &used_for(&request.data),
             login.as_ref(),
+            self.peer.filter(|_| !self.bindings.forwarded),
         )
         .await
         .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))?;
@@ -310,6 +311,9 @@ struct Bindings {
     // one that was refused, or is for an agent that is forwarded to another
     // machine, whose requests then come over this connection
     doubtful: bool,
+    // the requests may be from that other machine, and not from the process
+    // that is connected
+    forwarded: bool,
 }
 
 struct Binding {
@@ -324,6 +328,8 @@ impl Bindings {
         const MAX_BINDINGS: usize = 16;
         const MAX_SESSION: usize = 128;
 
+        // also if it is refused
+        self.forwarded |= details.last() != Some(&0);
         let Some((binding, forwarded)) = verified_binding(details) else {
             self.doubtful = true;
             return false;
@@ -652,6 +658,7 @@ mod test {
                 sync_timeout_duration: hour,
                 notifications_handler: crate::notifications::Handler::new(),
                 gate,
+                ssh_approvals: vec![],
                 last_environment: rbw::protocol::Environment::default(),
                 #[cfg(feature = "clipboard")]
                 clipboard: None,
@@ -1035,6 +1042,7 @@ mod test {
                 host_key: host.to_vec(),
             }],
             doubtful: false,
+            forwarded: false,
         };
         let binding = bound(b"session", &host);
         for data in [&unbound, &good] {
@@ -1157,6 +1165,10 @@ mod test {
                 .collect();
             assert_eq!(added, accepted);
             assert_eq!(bindings.is_direct(), direct);
+            assert_eq!(
+                bindings.forwarded,
+                details.iter().any(|details| details.last() != Some(&0))
+            );
         }
 
         let mut bindings = super::Bindings::default();

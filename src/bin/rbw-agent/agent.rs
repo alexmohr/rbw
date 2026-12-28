@@ -27,6 +27,7 @@ impl Agent {
         pub enum Event {
             Request(std::io::Result<tokio::net::UnixStream>),
             Timeout(()),
+            Logout,
             Sync(()),
         }
 
@@ -42,7 +43,7 @@ impl Agent {
                 notifications,
             )
             .map(|message| match message {
-                crate::notifications::Message::Logout => Event::Timeout(()),
+                crate::notifications::Message::Logout => Event::Logout,
                 crate::notifications::Message::Sync => Event::Sync(()),
             })
             .boxed();
@@ -84,6 +85,9 @@ impl Agent {
                     });
                 }
                 Event::Timeout(()) => {
+                    self.state.lock().await.timed_out();
+                }
+                Event::Logout => {
                     self.state.lock().await.clear();
                 }
                 Event::Sync(()) => {
@@ -208,6 +212,17 @@ async fn handle_request(
             )
             .await?;
             true
+        }
+        rbw::protocol::Action::SshApprove(request) => {
+            // sets the environment itself: this one is only done when the
+            // approved command is
+            return crate::actions::ssh_approve(
+                sock,
+                state,
+                environment,
+                request.clone(),
+            )
+            .await;
         }
         rbw::protocol::Action::GetSshLimits => {
             crate::actions::get_ssh_limits(sock, state.clone()).await?;

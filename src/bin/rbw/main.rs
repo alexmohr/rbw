@@ -7,6 +7,7 @@ mod actions;
 mod commands;
 mod sock;
 mod ssh_hosts;
+mod wrapper;
 
 #[derive(Debug, clap::Args)]
 struct FindArgs {
@@ -270,6 +271,43 @@ enum Opt {
         change: SshHosts,
     },
 
+    #[command(
+        name = "ssh-approve",
+        about = "Run a command whose ssh logins ask only once",
+        long_about = "Run a command whose ssh logins ask only once\n\n\
+            With ssh_confirm_logins turned on, the ssh agent asks before \
+            every login. This asks once, for all of the given machines, and \
+            then lets the command and what it starts log in to them until \
+            it ends. Logins to other machines, and by other programs, still \
+            ask."
+    )]
+    SshApprove {
+        #[arg(
+            long = "host",
+            value_name = "[USER@]NAME",
+            help = "Name of a machine in ssh_hosts, can be repeated. With \
+                a user, only logins as that user are approved",
+            required = true
+        )]
+        hosts: Vec<String>,
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            help = "Ask again after this time, also if the command still \
+                runs",
+            default_value_t = 3600,
+            value_parser = clap::value_parser!(u64)
+                .range(1..=rbw::protocol::MAX_APPROVAL)
+        )]
+        max_time: u64,
+        #[arg(
+            help = "Command to run, and its arguments",
+            last = true,
+            required = true
+        )]
+        command: Vec<std::ffi::OsString>,
+    },
+
     #[command(about = "View the password history for a given entry")]
     History {
         #[command(flatten)]
@@ -315,6 +353,7 @@ impl Opt {
             Self::SshHosts { change } => {
                 format!("ssh-hosts {}", change.subcommand_name())
             }
+            Self::SshApprove { .. } => "ssh-approve".to_string(),
             Self::History { .. } => "history".to_string(),
             Self::Lock => "lock".to_string(),
             Self::Purge => "purge".to_string(),
@@ -582,6 +621,11 @@ fn main() {
                 commands::ssh_hosts_remove(&machine)
             }
         },
+        Opt::SshApprove {
+            hosts,
+            max_time,
+            command,
+        } => commands::ssh_approve(hosts, max_time, &command),
         Opt::History { find_args } => commands::history(
             find_args.needle,
             find_args.user.as_deref(),

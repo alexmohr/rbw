@@ -679,6 +679,10 @@ async fn store_touch_id(keys: &rbw::locked::Keys) {
     }
 }
 
+// enough for an approval of many machines. what comes from a client is cut
+// shorter than this
+const MAX_PURPOSE: usize = 1000;
+
 // a hint for the user about where the prompt comes from. it proves nothing:
 // anything can show a window like this, and the purpose is only what the
 // client says
@@ -690,7 +694,7 @@ fn unlock_desc(
     let mut desc = format!("Unlock the vault '{profile}'");
     if let Some(purpose) = purpose {
         desc.push_str(" to ");
-        desc.push_str(&printable(purpose, 120));
+        desc.push_str(&printable(purpose, MAX_PURPOSE));
     }
     desc.push_str("\n\nAsked for by: ");
     desc.push_str(&requester.name);
@@ -713,7 +717,9 @@ pub async fn unlock(
     if let (Some(peer), Some(purpose)) = (peer, purpose) {
         state.lock().await.gate.note_purpose(peer, purpose);
     }
-    unlock_state(state, environment, peer, purpose, Some(sock)).await?;
+    let purpose = purpose.map(|purpose| printable(purpose, 120));
+    unlock_state(state, environment, peer, purpose.as_deref(), Some(sock))
+        .await?;
 
     respond_ack(sock).await?;
 
@@ -1614,7 +1620,10 @@ async fn save_ssh_limits(
     let Some(user_keys) = state.priv_key.as_ref() else {
         return Err(anyhow::anyhow!("agent is locked"));
     };
-    state.gate.set_ssh_limits(user_keys, &index_file, limits)
+    state.gate.set_ssh_limits(user_keys, &index_file, limits)?;
+    // they were for the machines that these names stood for before
+    state.ssh_approvals.clear();
+    Ok(())
 }
 
 fn ssh_list_change(
@@ -1710,6 +1719,108 @@ pub async fn change_ssh_logins(
     .await
 }
 
+// Asks once, and then lets the processes that the client starts log in for as
+// long as it stays connected.
+pub async fn ssh_approve(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: rbw::protocol::Environment,
+    request: rbw::protocol::SshApproval,
+) -> anyhow::Result<()> {
+    let wrapper = sock.peer().context("can't tell which process asked")?;
+    {
+        let mut state = state.lock().await;
+        state.set_last_environment(environment.clone());
+        state.set_timeout();
+    }
+    let limit = std::time::Duration::from_secs(
+        request.max_seconds.min(rbw::protocol::MAX_APPROVAL),
+    );
+    let what = approval_text(&request, limit);
+    let confirmed = unlock_state(
+        state.clone(),
+        &environment,
+        Some(wrapper),
+        Some(&what),
+        Some(sock),
+    )
+    .await?;
+
+    let limits = ssh_limits(&state).await?;
+    if !limits.ssh_confirm_logins {
+        // no login asks, so there is nothing to approve
+        return respond_ack(sock).await;
+    }
+    for host in &request.hosts {
+        let (_, name) = rbw::ssh_host::split_user(host).map_err(|why| {
+            anyhow::anyhow!("{why}: {}", printable(host, 60))
+        })?;
+        if !limits.ssh_hosts.iter().any(|host| host.name == *name) {
+            return Err(anyhow::anyhow!(
+                "{} is not in ssh_hosts",
+                printable(name, 60)
+            ));
+        }
+    }
+    if !confirmed || printable(&what, MAX_PURPOSE) != what {
+        confirm_signature(&state, &environment, Some(wrapper), &what)
+            .await
+            .context("the logins were not approved")?;
+    }
+
+    let connected = std::sync::Arc::new(());
+    {
+        let mut state = state.lock().await;
+        if state.needs_unlock() {
+            return Err(anyhow::anyhow!("agent is locked"));
+        }
+        state.ssh_approvals.push(crate::approval::Approval {
+            wrapper,
+            connected: std::sync::Arc::downgrade(&connected),
+            start: std::time::SystemTime::now(),
+            limit,
+            hosts: request.hosts,
+        });
+    }
+    let res = respond_ack(sock).await;
+    if res.is_ok() {
+        // the wrapper sends nothing more, so this waits for it to exit
+        tokio::select! {
+            () = sock.closed() => {}
+            () = crate::timeout::sleep_wall_clock(limit) => {}
+        }
+    }
+    drop(connected);
+    let mut state = state.lock().await;
+    state
+        .ssh_approvals
+        .retain(crate::approval::Approval::is_active);
+    if !state.needs_unlock() {
+        state.set_timeout();
+    }
+    // nothing is left to tell the wrapper
+    Ok(())
+}
+
+fn approval_text(
+    request: &rbw::protocol::SshApproval,
+    limit: std::time::Duration,
+) -> String {
+    let machines: Vec<_> = request
+        .hosts
+        .iter()
+        // a user and a name of 40 characters each
+        .map(|host| format!("\"{}\"", printable(host, 81)))
+        .collect();
+    format!(
+        "log in to {} without asking again while this runs: {} (for at most \
+         {})",
+        machines.join(", "),
+        printable(&request.command, 200),
+        humantime::format_duration(limit)
+    )
+}
+
 // What to ask before a login, to finish "Type the master password to ...".
 // None if it needs no confirmation.
 fn login_to_confirm(
@@ -1760,6 +1871,8 @@ pub async fn find_ssh_private_key(
     used_for: &str,
     // None if it is certainly not for a login
     login: Option<&crate::ssh_agent::Login>,
+    // the process that an approval has to cover, if one can
+    started: Option<crate::sock::Peer>,
 ) -> anyhow::Result<ssh_agent_lib::ssh_key::PrivateKey> {
     let fingerprint = ssh_fingerprint(&request_public_key);
     let index_file = gate_index_file().await?;
@@ -1785,6 +1898,7 @@ pub async fn find_ssh_private_key(
         || format!("sign with the ssh key {fingerprint} {used_for}"),
         |login| format!("{login} with the ssh key {fingerprint}"),
     );
+    let purpose = printable(&purpose, 120);
     let confirmed =
         unlock_state(state.clone(), &environment, peer, Some(&purpose), None)
             .await?;
@@ -1792,11 +1906,21 @@ pub async fn find_ssh_private_key(
     let limits = ssh_limits(&state).await?;
     check_ssh_key_allowed(&limits, &fingerprint)?;
     let confirm_key = limits.confirms(&fingerprint);
+    let approved = match (started, login) {
+        (Some(peer), Some(login)) => {
+            state.lock().await.ssh_approvals.iter().any(|approval| {
+                approval.covers(peer, login, &limits.ssh_hosts)
+            })
+        }
+        _ => false,
+    };
     let login = login_to_confirm(&limits, login);
     // before the first unlock, the prompt showed a list that could not be
     // checked. that only counts if the real one says the same
     let ask = (confirm_key && !confirmed)
-        || (login.is_some() && !(confirmed && login == shown_login));
+        || (login.is_some()
+            && !approved
+            && !(confirmed && login == shown_login));
 
     let request_bytes = request_public_key.to_bytes();
 

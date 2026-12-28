@@ -2,6 +2,7 @@ use anyhow::Context as _;
 
 mod actions;
 mod agent;
+mod approval;
 mod daemon;
 mod debugger;
 mod gate;
@@ -47,6 +48,7 @@ async fn tokio_main(
             sync_timeout_duration,
             notifications_handler,
             gate: crate::gate::Gate::default(),
+            ssh_approvals: vec![],
             last_environment: rbw::protocol::Environment::default(),
             #[cfg(feature = "clipboard")]
             clipboard: arboard::Clipboard::new()
