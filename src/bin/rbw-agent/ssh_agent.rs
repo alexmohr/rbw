@@ -35,6 +35,7 @@ impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
         SshSession {
             state: self.state.clone(),
             peer: crate::sock::Peer::of(socket),
+            bindings: Bindings::default(),
         }
     }
 }
@@ -44,6 +45,7 @@ impl ssh_agent_lib::agent::Agent<tokio::net::UnixListener> for SshAgent {
 struct SshSession {
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     peer: Option<crate::sock::Peer>,
+    bindings: Bindings,
 }
 
 #[ssh_agent_lib::async_trait]
@@ -80,11 +82,18 @@ impl ssh_agent_lib::agent::Session for SshSession {
         let pubkey =
             ssh_agent_lib::ssh_key::PublicKey::new(request.pubkey, "");
 
+        let login = login(
+            &request.data,
+            &pubkey.to_bytes().unwrap_or_default(),
+            &self.bindings,
+        );
+
         let private_key = crate::actions::find_ssh_private_key(
             self.state.clone(),
             self.peer,
             pubkey,
             &used_for(&request.data),
+            login.as_ref(),
         )
         .await
         .map_err(|e| ssh_agent_lib::error::AgentError::Other(e.into()))?;
@@ -149,6 +158,36 @@ impl ssh_agent_lib::agent::Session for SshSession {
             )),
         }
     }
+
+    async fn extension(
+        &mut self,
+        extension: ssh_agent_lib::proto::Extension,
+    ) -> Result<
+        Option<ssh_agent_lib::proto::Extension>,
+        ssh_agent_lib::error::AgentError,
+    > {
+        const EXTENSION: u8 = 27;
+
+        // kept in any case: while the agent is locked, it may not know yet
+        // whether this will be needed
+        if extension.name == "session-bind@openssh.com"
+            && self.bindings.add(extension.details.as_ref())
+            && self
+                .state
+                .lock()
+                .await
+                .gate
+                .ssh_limits()
+                .is_some_and(|limits| limits.ssh_confirm_logins)
+        {
+            return Ok(None);
+        }
+        // what an agent without extensions answers
+        Err(ssh_agent_lib::proto::ProtoError::UnsupportedCommand {
+            command: EXTENSION,
+        }
+        .into())
+    }
 }
 
 // Says what a signature is for, from the data that is signed, so a client
@@ -178,6 +217,172 @@ fn login_user(data: &[u8]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(user).to_string())
+}
+
+// What is known about a login from the data that is signed for it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Login {
+    pub user: Option<String>,
+    // the fingerprint of the server's key. None if nothing proves which
+    // machine it is
+    pub host_key: Option<String>,
+}
+
+// None only for what can't be a login: a server would have to use 1.4 GB of
+// session id to accept data that starts with SSHSIG
+fn login(data: &[u8], key: &[u8], bindings: &Bindings) -> Option<Login> {
+    if namespace(data).is_some() {
+        return None;
+    }
+    let host_key = complete_login(data, key).and_then(|(session, named)| {
+        match (named, bindings.host_key(session)) {
+            (Some(named), Some(bound)) if named != bound => None,
+            (Some(named), _) => Some(named),
+            (None, bound) => bound.filter(|_| bindings.is_direct()),
+        }
+    });
+    Some(Login {
+        user: login_user(data),
+        host_key: host_key.and_then(host_fingerprint),
+    })
+}
+
+// None for a certificate: ssh-keygen shows the fingerprint of the key in it,
+// which would need a look at who signed it too
+fn host_fingerprint(host_key: &[u8]) -> Option<String> {
+    use sha2::Digest as _;
+
+    let (key_type, _) = ssh_string(host_key)?;
+    (!key_type.ends_with(b"-cert-v01@openssh.com")).then(|| {
+        ssh_agent_lib::ssh_key::Fingerprint::Sha256(
+            sha2::Sha256::digest(host_key).into(),
+        )
+        .to_string()
+    })
+}
+
+// The session id and the host key, if the login names one. This is RFC 4252,
+// section 7, or publickey-hostbound-v00@openssh.com from the PROTOCOL file of
+// OpenSSH, which adds the host key. The server only accepts that signature if
+// the host key is its own.
+fn complete_login<'a>(
+    data: &'a [u8],
+    key: &[u8],
+) -> Option<(&'a [u8], Option<&'a [u8]>)> {
+    const USERAUTH_REQUEST: u8 = 50;
+
+    let (session, rest) = ssh_string(data)?;
+    let rest = rest.strip_prefix(&[USERAUTH_REQUEST])?;
+    let (user, rest) = ssh_string(rest)?;
+    let (service, rest) = ssh_string(rest)?;
+    let (method, rest) = ssh_string(rest)?;
+    let rest = rest.strip_prefix(&[1])?;
+    let (algorithm, rest) = ssh_string(rest)?;
+    let (signed_with, rest) = ssh_string(rest)?;
+    let (host_key, rest) = match method {
+        b"publickey" => (None, rest),
+        b"publickey-hostbound-v00@openssh.com" => {
+            let (host_key, rest) = ssh_string(rest)?;
+            (Some(host_key), rest)
+        }
+        _ => return None,
+    };
+
+    let key_type = match algorithm {
+        b"rsa-sha2-256" | b"rsa-sha2-512" => b"ssh-rsa",
+        other => other,
+    };
+    (!session.is_empty()
+        && std::str::from_utf8(user).is_ok()
+        && service == b"ssh-connection"
+        && key_type == ssh_string(key)?.0
+        && signed_with == key
+        && rest.is_empty())
+    .then_some((session, host_key))
+}
+
+// What session-bind@openssh.com from the PROTOCOL.agent file of OpenSSH said
+// on this connection. The server signs the session id, which is a hash over
+// its host key among others, so another server's signature doesn't fit it.
+#[derive(Default)]
+struct Bindings {
+    verified: Vec<Binding>,
+    // one that was refused, or is for an agent that is forwarded to another
+    // machine, whose requests then come over this connection
+    doubtful: bool,
+}
+
+struct Binding {
+    session: Vec<u8>,
+    host_key: Vec<u8>,
+}
+
+impl Bindings {
+    // the same rules as process_ext_session_bind in ssh-agent.c: a refusal
+    // is final, and nothing can follow a binding that is not forwarded
+    fn add(&mut self, details: &[u8]) -> bool {
+        const MAX_BINDINGS: usize = 16;
+        const MAX_SESSION: usize = 128;
+
+        let Some((binding, forwarded)) = verified_binding(details) else {
+            self.doubtful = true;
+            return false;
+        };
+        let known = self.host_key(&binding.session);
+        if known == Some(&binding.host_key) && !forwarded {
+            return true;
+        }
+        let refused = known.is_some()
+            || self.is_direct()
+            || self.verified.len() == MAX_BINDINGS
+            || binding.session.len() > MAX_SESSION;
+        self.doubtful |= refused || forwarded;
+        if !refused {
+            self.verified.push(binding);
+        }
+        !refused
+    }
+
+    fn host_key(&self, session: &[u8]) -> Option<&[u8]> {
+        self.verified
+            .iter()
+            .find(|binding| binding.session == session)
+            .map(|binding| binding.host_key.as_slice())
+    }
+
+    // whether this is known to be the connection of an ssh that logs in with
+    // it, and nothing else
+    fn is_direct(&self) -> bool {
+        self.verified.len() == 1 && !self.doubtful
+    }
+}
+
+fn verified_binding(details: &[u8]) -> Option<(Binding, bool)> {
+    use signature::Verifier as _;
+
+    let (host_key, rest) = ssh_string(details)?;
+    let (session, rest) = ssh_string(rest)?;
+    let (signature, rest) = ssh_string(rest)?;
+    let forwarded = match rest {
+        [0] => false,
+        [_] => true,
+        _ => return None,
+    };
+    ssh_agent_lib::ssh_key::PublicKey::from_bytes(host_key)
+        .ok()?
+        .key_data()
+        .verify(
+            session,
+            &ssh_agent_lib::ssh_key::Signature::try_from(signature).ok()?,
+        )
+        .ok()?;
+    Some((
+        Binding {
+            session: session.to_vec(),
+            host_key: host_key.to_vec(),
+        },
+        forwarded,
+    ))
 }
 
 // what ssh-keygen -Y sign makes, for example for git
@@ -307,6 +512,30 @@ mod test {
                 keys,
             )
             .await
+        }
+
+        async fn set_logins(
+            &self,
+            change: rbw::protocol::SshLogins,
+        ) -> anyhow::Result<()> {
+            crate::actions::change_ssh_logins(
+                &self.state,
+                &rbw::protocol::Environment::default(),
+                None,
+                change,
+            )
+            .await
+        }
+
+        // sets them with the master password, and then refuses every prompt
+        async fn confirm_logins(&self, hosts: &[String]) {
+            use rbw::protocol::SshLogins::{Confirm, Hosts};
+
+            self.answers(&typed(PASSWORD));
+            let hosts = hosts.iter().map(|h| h.parse().unwrap()).collect();
+            self.set_logins(Hosts(hosts)).await.unwrap();
+            self.set_logins(Confirm(true)).await.unwrap();
+            self.answers(CANCEL);
         }
 
         fn last_prompt(&self) -> String {
@@ -523,6 +752,7 @@ mod test {
         let mut session = super::SshSession {
             state: setup.state.clone(),
             peer: None,
+            bindings: super::Bindings::default(),
         };
 
         for (ssh_keys, allowed) in [
@@ -691,6 +921,7 @@ mod test {
         let mut session = super::SshSession {
             state: setup.state.clone(),
             peer: None,
+            bindings: super::Bindings::default(),
         };
         let request = |key: &ssh_agent_lib::ssh_key::PublicKey| {
             ssh_agent_lib::proto::SignRequest {
@@ -738,6 +969,628 @@ mod test {
         setup.answers(CANCEL);
         session.sign(request(&admin)).await.unwrap_err();
         assert_eq!(setup.asked(), 10);
+    }
+
+    fn public_key(
+        file: &std::path::Path,
+    ) -> ssh_agent_lib::ssh_key::PublicKey {
+        std::fs::read_to_string(file).unwrap().parse().unwrap()
+    }
+
+    fn bytes(b: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(b.len()).unwrap();
+        [&len.to_be_bytes(), b].concat()
+    }
+
+    fn host_key(kind: &str, n: u8) -> Vec<u8> {
+        [string(kind), bytes(&[n; 32])].concat()
+    }
+
+    fn host_fingerprint(host_key: &[u8]) -> String {
+        super::host_fingerprint(host_key).unwrap()
+    }
+
+    fn login_to(user: &str, key: &[u8], host_key: &[u8]) -> Vec<u8> {
+        [
+            login(user),
+            string("ssh-ed25519"),
+            bytes(key),
+            bytes(host_key),
+        ]
+        .concat()
+    }
+
+    // publickey, without a host key
+    fn unbound_login(user: &str, key: &[u8]) -> Vec<u8> {
+        [
+            string("session"),
+            vec![50],
+            string(user),
+            string("ssh-connection"),
+            string("publickey"),
+            vec![1],
+            string("ssh-ed25519"),
+            bytes(key),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn recognizes_a_machine_only_in_a_complete_login() {
+        let key = host_key("ssh-ed25519", 1);
+        let host = host_key("ssh-ed25519", 2);
+        let good = login_to("root", &key, &host);
+        let none = super::Bindings::default();
+        let known = Some(super::Login {
+            user: Some("root".to_string()),
+            host_key: Some(host_fingerprint(&host)),
+        });
+        assert_eq!(super::login(&good, &key, &none), known);
+
+        // with a binding, it doesn't have to name the host key
+        let unbound = unbound_login("root", &key);
+        let bound = |session: &[u8], host: &[u8]| super::Bindings {
+            verified: vec![super::Binding {
+                session: session.to_vec(),
+                host_key: host.to_vec(),
+            }],
+            doubtful: false,
+        };
+        let binding = bound(b"session", &host);
+        for data in [&unbound, &good] {
+            assert_eq!(super::login(data, &key, &binding), known);
+        }
+        let other_host = host_key("ssh-ed25519", 3);
+        for (data, binding) in [
+            (&unbound, &none),
+            (&unbound, &bound(b"other", &host)),
+            (&good, &bound(b"session", &other_host)),
+        ] {
+            let login = super::login(data, &key, binding).unwrap();
+            assert_eq!(login.host_key, None);
+        }
+
+        let replaced = |from: &[u8], to: &[u8]| {
+            let at = good.windows(from.len()).position(|w| w == from);
+            let at = at.unwrap();
+            [&good[..at], to, &good[at + from.len()..]].concat()
+        };
+        let mut unknown = vec![
+            [unbound.clone(), vec![0]].concat(),
+            [good.clone(), vec![0]].concat(),
+            login_to("root", &host_key("ssh-ed25519", 3), &host),
+            login_to(
+                "root",
+                &key,
+                &host_key("ssh-ed25519-cert-v01@openssh.com", 2),
+            ),
+            login_to("root", &key, b""),
+            replaced(&string("session"), &string("")),
+            replaced(&string("root"), &bytes(b"\xff")),
+            replaced(&string("ssh-connection"), &string("other")),
+            replaced(
+                &[string("ssh-ed25519"), bytes(&key)].concat(),
+                &[string("ssh-rsa"), bytes(&key)].concat(),
+            ),
+            replaced(
+                &[vec![1], string("ssh-ed25519")].concat(),
+                &[vec![0], string("ssh-ed25519")].concat(),
+            ),
+            b"hello".to_vec(),
+            b"SSHSIG\xff\xff\xff\xffgit".to_vec(),
+        ];
+        for complete in [&good, &unbound] {
+            unknown.extend(
+                (0..complete.len()).map(|len| complete[..len].to_vec()),
+            );
+        }
+        for data in unknown {
+            let login = super::login(&data, &key, &binding).unwrap();
+            assert_eq!(login.host_key, None, "{data:?}");
+        }
+
+        let git = [b"SSHSIG".to_vec(), string("git")].concat();
+        assert_eq!(super::login(&git, &key, &none), None);
+    }
+
+    // what ssh sends after the key exchange
+    fn session_bind(
+        host: &ssh_agent_lib::ssh_key::PrivateKey,
+        signed: &str,
+        session: &str,
+        forwarded: u8,
+    ) -> Vec<u8> {
+        use signature::Signer as _;
+
+        let signature: ssh_agent_lib::ssh_key::Signature =
+            host.try_sign(signed.as_bytes()).unwrap();
+        [
+            bytes(&host.public_key().to_bytes().unwrap()),
+            string(session),
+            bytes(&Vec::try_from(signature).unwrap()),
+            vec![forwarded],
+        ]
+        .concat()
+    }
+
+    fn private_key(algorithm: &str) -> ssh_agent_lib::ssh_key::PrivateKey {
+        ssh_agent_lib::ssh_key::PrivateKey::random(
+            &mut rand_8::rngs::OsRng,
+            ssh_agent_lib::ssh_key::Algorithm::new(algorithm).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn follows_the_rules_of_ssh_agent_for_bindings() {
+        let host = private_key("ssh-ed25519");
+        let ecdsa = private_key("ecdsa-sha2-nistp256");
+        let good = session_bind(&host, "a", "a", 0);
+        let forwarded = session_bind(&host, "a", "a", 1);
+        let next = session_bind(&ecdsa, "b", "b", 0);
+        let wrong = session_bind(&host, "b", "a", 0);
+        let host_key = host.public_key().to_bytes().unwrap();
+        let ecdsa_key = ecdsa.public_key().to_bytes().unwrap();
+        let trailing = [good.clone(), vec![0]].concat();
+        let same_session = session_bind(&ecdsa, "a", "a", 0);
+
+        // which are accepted, and whether the first session is known by its
+        // binding alone
+        for (details, accepted, direct) in [
+            (&[&good][..], &[true][..], true),
+            (&[&good, &good], &[true, true], true),
+            (&[&next], &[true], true),
+            (&[&good, &next], &[true, false], false),
+            (&[&good, &same_session], &[true, false], false),
+            (&[&good, &forwarded], &[true, false], false),
+            (&[&forwarded], &[true], false),
+            (&[&forwarded, &next], &[true, true], false),
+            (&[&wrong], &[false], false),
+            (&[&wrong, &good], &[false, true], false),
+            (&[&trailing], &[false], false),
+            (&[&b"".to_vec()], &[false], false),
+        ] {
+            let mut bindings = super::Bindings::default();
+            let added: Vec<_> = details
+                .iter()
+                .map(|details| bindings.add(details))
+                .collect();
+            assert_eq!(added, accepted);
+            assert_eq!(bindings.is_direct(), direct);
+        }
+
+        let mut bindings = super::Bindings::default();
+        assert!(bindings.add(&forwarded) && bindings.add(&next));
+        assert_eq!(bindings.host_key(b"a"), Some(host_key.as_slice()));
+        assert_eq!(bindings.host_key(b"b"), Some(ecdsa_key.as_slice()));
+    }
+
+    #[test]
+    fn asks_before_every_login_that_is_not_exempt() {
+        crate::test_home::run(
+            "ssh_agent::test::asks_before_every_login_that_is_not_exempt",
+            confirm_logins,
+        );
+    }
+
+    #[tokio::main]
+    async fn confirm_logins(dir: &std::path::Path) {
+        use rbw::protocol::SshLogins::{Confirm, Hosts};
+        use ssh_agent_lib::agent::Session as _;
+
+        let setup = setup(dir, &["laptop"]);
+        let laptop = public_key(&dir.join("laptop.pub"));
+        let key = laptop.to_bytes().unwrap();
+        let [ed25519, rsa, known, unlisted] =
+            [1, 2, 3, 4].map(|n| host_key("ssh-ed25519", n));
+        let mut session = super::SshSession {
+            state: setup.state.clone(),
+            peer: None,
+            bindings: super::Bindings::default(),
+        };
+        let request = |data: Vec<u8>| ssh_agent_lib::proto::SignRequest {
+            pubkey: laptop.key_data().clone(),
+            data,
+            flags: 0,
+        };
+        let to = |user: &str, host: &[u8]| login_to(user, &key, host);
+        let git = [b"SSHSIG".to_vec(), string("git")].concat();
+        let record = rbw::dirs::gate_index_file(
+            &rbw::config::Config::load().unwrap().server_name(),
+            EMAIL,
+        );
+
+        let everything = [
+            to("root", &unlisted),
+            unbound_login("root", &key),
+            b"hello".to_vec(),
+            git.clone(),
+        ];
+        for data in everything.clone() {
+            session.sign(request(data)).await.unwrap();
+        }
+        assert_eq!(setup.asked(), 0);
+        let before = std::fs::read_to_string(&record).unwrap();
+        assert!(!before.contains("ssh_confirm_logins"));
+        assert!(!before.contains("ssh_hosts"));
+
+        // only the master password turns it on
+        setup.set_logins(Confirm(true)).await.unwrap_err();
+        assert_eq!(setup.asked(), 1);
+        session.sign(request(to("root", &rsa))).await.unwrap();
+
+        // without a list, every login asks
+        setup.confirm_logins(&[]).await;
+        assert!(setup.last_prompt().contains("Known machines: none"));
+        for data in [
+            to("root", &ed25519),
+            unbound_login("root", &key),
+            b"hello".to_vec(),
+        ] {
+            let asked = setup.asked();
+            session.sign(request(data)).await.unwrap_err();
+            assert_eq!(setup.asked(), asked + 1);
+        }
+        let asked = setup.asked();
+        session.sign(request(git.clone())).await.unwrap();
+        assert_eq!(setup.asked(), asked);
+
+        let entry = |machine: &str, host: &[u8]| {
+            format!("{machine}={}", host_fingerprint(host))
+        };
+        let hosts = [
+            entry("exempt:backup@server", &ed25519),
+            entry("exempt:lab", &rsa),
+            entry("known", &known),
+        ];
+        setup.confirm_logins(&hosts).await;
+        let prompt = setup.last_prompt();
+        for host in &hosts {
+            assert!(prompt.contains(host), "{prompt}");
+        }
+
+        let asked = setup.asked();
+        for data in [
+            to("backup", &ed25519),
+            to("root", &rsa),
+            to("backup", &rsa),
+            git.clone(),
+        ] {
+            session.sign(request(data)).await.unwrap();
+        }
+        assert_eq!(setup.asked(), asked);
+
+        let wrong_key = host_key("ssh-ed25519", 9);
+        let unlisted_name =
+            format!("the unlisted machine {}", host_fingerprint(&unlisted));
+        for (data, prompt) in [
+            (to("root", &ed25519), "log in to \"server\" as \"root\""),
+            (to("backup:x", &ed25519), "\"server\" as \"backup:x\""),
+            (to("root", &known), "log in to \"known\" as \"root\""),
+            // such as the second host key of the same machine
+            (to("backup", &unlisted), unlisted_name.as_str()),
+            (
+                unbound_login("root", &key),
+                "an unknown machine as \"root\"",
+            ),
+            (
+                login_to("root", &wrong_key, &rsa),
+                "an unknown machine as \"root\"",
+            ),
+            (
+                [to("root", &rsa), vec![0]].concat(),
+                "an unknown machine as \"root\"",
+            ),
+            (b"hello".to_vec(), "log in to an unknown machine%0A"),
+        ] {
+            let asked = setup.asked();
+            session.sign(request(data)).await.unwrap_err();
+            assert_eq!(setup.asked(), asked + 1);
+            let shown = setup.last_prompt();
+            assert!(shown.contains(prompt), "{shown}");
+            assert!(!shown.contains("laptop"), "{shown}");
+        }
+
+        setup.answers(&typed(PASSWORD));
+        let asked = setup.asked();
+        for n in 1..=2 {
+            session.sign(request(to("root", &known))).await.unwrap();
+            assert_eq!(setup.asked(), asked + n);
+        }
+
+        // a login that names no host key, on connections with a binding
+        let bound = private_key("ssh-ed25519");
+        let bound_key = bound.public_key().to_bytes().unwrap();
+        setup
+            .confirm_logins(&[
+                entry("exempt:bound", &bound_key),
+                entry("exempt:lab", &rsa),
+                entry("known", &known),
+            ])
+            .await;
+        let unbound = unbound_login("root", &key);
+        for (bind, data, asks) in [
+            (Some(("session", "session", 0)), &unbound, false),
+            (Some(("other", "session", 0)), &unbound, true),
+            (Some(("other", "other", 0)), &unbound, true),
+            (Some(("session", "session", 1)), &unbound, true),
+            // a connection without one, after those that had one
+            (None, &unbound, true),
+            (Some(("session", "session", 0)), &to("root", &rsa), true),
+            (Some(("other", "other", 0)), &to("root", &rsa), false),
+        ] {
+            let mut session = super::SshSession {
+                state: setup.state.clone(),
+                peer: None,
+                bindings: super::Bindings::default(),
+            };
+            if let Some((signed, id, forwarded)) = bind {
+                let details = session_bind(&bound, signed, id, forwarded);
+                let answer = session
+                    .extension(ssh_agent_lib::proto::Extension {
+                        name: "session-bind@openssh.com".to_string(),
+                        details: details.into(),
+                    })
+                    .await;
+                assert_eq!(answer.is_ok(), signed == id);
+            }
+            let asked = setup.asked();
+            let signed = session.sign(request(data.clone())).await;
+            assert_eq!(signed.is_err(), asks, "{bind:?}");
+            assert_eq!(setup.asked(), asked + usize::from(asks));
+        }
+        setup.answers(&typed(PASSWORD));
+        let asked = setup.asked();
+
+        // a prompt to unlock that names the machine is enough
+        setup.state.lock().await.clear();
+        session.sign(request(to("root", &known))).await.unwrap();
+        assert_eq!(setup.asked(), asked + 1);
+        assert!(setup
+            .last_prompt()
+            .contains("to log in to \"known\" as \"root\""));
+        // also the first one after a start
+        let start_again = || async {
+            let mut state = setup.state.lock().await;
+            state.clear();
+            state.gate = crate::gate::Gate::default();
+        };
+        start_again().await;
+        session.sign(request(to("root", &known))).await.unwrap();
+        assert_eq!(setup.asked(), asked + 2);
+        assert!(setup
+            .last_prompt()
+            .contains("to log in to \"known\" as \"root\""));
+
+        // a list that was changed to show another name, or to ask nothing
+        let genuine = read(&record);
+        for (from, to_name) in
+            [("known=", "other="), ("known=", "exempt:known=")]
+        {
+            let forged = genuine.replace(from, to_name);
+            assert_ne!(forged, genuine);
+            start_again().await;
+            std::fs::write(&record, &forged).unwrap();
+            session.sign(request(to("root", &known))).await.unwrap_err();
+        }
+        // and one that is put back while the prompt is open
+        let pinentry = dir.join("pinentry");
+        let script = read(&pinentry);
+        std::fs::write(dir.join("genuine"), &genuine).unwrap();
+        std::fs::write(
+            &pinentry,
+            script.replace(
+                "echo OK\n",
+                &format!(
+                    "echo OK\ncp '{}' '{}'\n",
+                    dir.join("genuine").display(),
+                    record.display()
+                ),
+            ),
+        )
+        .unwrap();
+        start_again().await;
+        std::fs::write(&record, genuine.replace("known=", "other=")).unwrap();
+        let asked = setup.asked();
+        session.sign(request(to("root", &known))).await.unwrap();
+        assert_eq!(setup.asked(), asked + 2);
+        assert!(setup.last_prompt().contains("\"known\""));
+        std::fs::write(&pinentry, script).unwrap();
+
+        // a key to confirm asks for an exempt machine too, and only once
+        setup
+            .set(
+                rbw::protocol::SshList::Confirmed,
+                Some(vec![fingerprint(&laptop)]),
+            )
+            .await
+            .unwrap();
+        for (host, prompt) in [
+            (
+                &rsa,
+                "sign with the ssh key \"laptop\" to log in as \"root\"",
+            ),
+            (&known, "\"laptop\" to log in to \"known\" as \"root\""),
+        ] {
+            let asked = setup.asked();
+            session.sign(request(to("root", host))).await.unwrap();
+            assert_eq!(setup.asked(), asked + 1);
+            let shown = setup.last_prompt();
+            assert!(shown.contains(prompt), "{shown}");
+        }
+        setup
+            .set(rbw::protocol::SshList::Confirmed, None)
+            .await
+            .unwrap();
+
+        // one machine can't have two names
+        let twice = [entry("a", &rsa), entry("b", &rsa)]
+            .map(|host| host.parse().unwrap());
+        let asked = setup.asked();
+        setup.set_logins(Hosts(twice.to_vec())).await.unwrap_err();
+        assert_eq!(setup.asked(), asked);
+
+        // off again, also without clearing the list
+        setup.set_logins(Confirm(false)).await.unwrap();
+        session
+            .extension(ssh_agent_lib::proto::Extension {
+                name: "session-bind@openssh.com".to_string(),
+                details: session_bind(&bound, "a", "a", 0).into(),
+            })
+            .await
+            .unwrap_err();
+        let asked = setup.asked();
+        for data in everything {
+            session.sign(request(data)).await.unwrap();
+        }
+        assert_eq!(setup.asked(), asked);
+        setup.set_logins(Hosts(vec![])).await.unwrap();
+        assert_eq!(limits_in(&before), limits_in(&read(&record)));
+    }
+
+    fn read(file: &std::path::Path) -> String {
+        std::fs::read_to_string(file).unwrap()
+    }
+
+    // as they are stored, which is what other versions of the agent see
+    fn limits_in(record: &str) -> String {
+        let record: serde_json::Value = serde_json::from_str(record).unwrap();
+        let payload = record["payload"].as_str().unwrap();
+        let at = payload.find("\"ssh_limits\"").unwrap();
+        payload[at..].to_string()
+    }
+
+    #[test]
+    fn knows_the_machine_of_a_real_login() {
+        crate::test_home::run(
+            "ssh_agent::test::knows_the_machine_of_a_real_login",
+            log_in,
+        );
+    }
+
+    #[tokio::main]
+    async fn log_in(dir: &std::path::Path) {
+        const ED25519: &str = "HostKeyAlgorithms=ssh-ed25519";
+        const RSA: &str = "HostKeyAlgorithms=rsa-sha2-512";
+        const ECDSA: &str = "HostKeyAlgorithms=ecdsa-sha2-nistp256";
+        // leaves the host key out of the data that is signed
+        const UNBOUND: &str = "PubkeyAuthentication=unbound";
+        // nothing vouches for the certificate, so ssh goes on with the plain
+        // key, which newer versions only do if that is allowed too
+        const CERTIFICATE: &str =
+            "HostKeyAlgorithms=ssh-ed25519-cert-v01@openssh.com,ssh-ed25519";
+
+        let Some(sshd) = crate::test_home::sshd() else {
+            eprintln!("skipped: there is no usable sshd");
+            return;
+        };
+        let setup = setup(dir, &["laptop"]);
+        tokio::spawn(super::SshAgent::new(setup.state.clone()).run());
+
+        let keys = ["ed25519", "rsa", "ecdsa"].map(|kind| {
+            let key = dir.join(format!("host_{kind}"));
+            run(std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", kind, "-N", "", "-f"])
+                .arg(&key));
+            key
+        });
+        let [ed25519, rsa, ecdsa] = &keys;
+        let config = dir.join("sshd_config");
+        let server = format!(
+            "AuthorizedKeysFile {}\nStrictModes no\nUsePAM no\n\
+             PermitRootLogin yes\nPidFile none\n\
+             HostKey {}\nHostKey {}\nHostKey {}\n",
+            dir.join("laptop.pub").display(),
+            ed25519.display(),
+            rsa.display(),
+            ecdsa.display()
+        );
+        std::fs::write(&config, &server).unwrap();
+        // a second server, whose host key has a certificate
+        run(std::process::Command::new("ssh-keygen")
+            .args(["-q", "-h", "-I", "server", "-s"])
+            .args([rsa, &ed25519.with_extension("pub")]));
+        let config_with_certificate = dir.join("sshd_config_certificate");
+        let server = format!(
+            "{server}HostCertificate {}\n",
+            dir.join("host_ed25519-cert.pub").display()
+        );
+        std::fs::write(&config_with_certificate, server).unwrap();
+
+        let id = std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let me = String::from_utf8(id.stdout).unwrap().trim().to_string();
+        let key = dir.join("laptop.pub");
+        let ssh = |user: &str, config: &std::path::Path, options: &[&str]| {
+            let mut ssh = std::process::Command::new("ssh");
+            ssh.args(["-F", "none", "-T", "-l", user, "-i"])
+                .arg(&key)
+                .arg("-o")
+                .arg(format!(
+                    "ProxyCommand={sshd} -i -f {}",
+                    config.display()
+                ))
+                .args(["-o", "IdentitiesOnly=yes"])
+                .args(["-o", "BatchMode=yes"])
+                .args(["-o", "StrictHostKeyChecking=no"])
+                .args(["-o", "UserKnownHostsFile=/dev/null"])
+                .args(options.iter().flat_map(|option| ["-o", option]))
+                .args(["server", "true"])
+                .env("SSH_AUTH_SOCK", rbw::dirs::ssh_agent_socket_file());
+            tokio::task::spawn_blocking(move || {
+                let output = ssh.output().unwrap();
+                let log = String::from_utf8_lossy(&output.stderr).to_string();
+                (output.status.success(), log)
+            })
+        };
+        let (ok, log) = ssh(&me, &config, &[]).await.unwrap();
+        assert!(ok, "{log}");
+        assert_eq!(setup.asked(), 0);
+
+        let entries = keys.each_ref().map(|key| {
+            let key = fingerprint(&public_key(&key.with_extension("pub")));
+            format!("exempt:{me}@server={key}")
+        });
+        setup.confirm_logins(&entries).await;
+        let asked = setup.asked();
+        for kind in [ED25519, RSA, ECDSA] {
+            for options in [&[kind][..], &[kind, UNBOUND]] {
+                let (ok, log) = ssh(&me, &config, options).await.unwrap();
+                assert!(ok, "{log}");
+                assert_eq!(setup.asked(), asked, "{options:?}");
+            }
+        }
+
+        setup.confirm_logins(&entries[..1]).await;
+        // sshd ignores the part after the colon
+        let styled = format!("{me}:x");
+        let rsa = fingerprint(&public_key(&rsa.with_extension("pub")));
+        for (user, config, options, prompt) in [
+            (&styled, &config, &[ED25519][..], "log in to \"server\""),
+            (&me, &config, &[RSA], rsa.as_str()),
+            (&me, &config, &[RSA, UNBOUND], rsa.as_str()),
+            (
+                &me,
+                &config_with_certificate,
+                &[CERTIFICATE],
+                "an unknown machine",
+            ),
+        ] {
+            setup.answers(CANCEL);
+            let asked = setup.asked();
+            let (ok, _) = ssh(user, config, options).await.unwrap();
+            assert!(!ok);
+            assert_eq!(setup.asked(), asked + 1);
+            let shown = setup.last_prompt();
+            assert!(shown.contains(prompt), "{shown}");
+
+            setup.answers(&typed(PASSWORD));
+            let (ok, log) = ssh(user, config, options).await.unwrap();
+            assert!(ok, "{log}");
+            assert_eq!(setup.asked(), asked + 2);
+        }
     }
 
     fn run(command: &mut std::process::Command) {

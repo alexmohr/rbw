@@ -21,8 +21,9 @@ pub const VERSION: u32 = {
 // changes of the protocol since the last release. An agent that doesn't know
 // `entry_key` in `Encrypt` would use the wrong key without an error, and one
 // that doesn't know `purpose` in `Unlock` would not show it. A client that
-// doesn't know `Notice` would take it for the answer.
-const REVISION: u32 = 4;
+// doesn't know `Notice` would take it for the answer. An agent that doesn't
+// know the ssh logins would not ask about them.
+const REVISION: u32 = 5;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Request {
@@ -181,6 +182,12 @@ pub struct SshLimits {
     pub ssh_keys: Option<Vec<String>>,
     // those that the user has to confirm every signature with
     pub ssh_confirm_keys: Option<Vec<String>>,
+    // whether to confirm logins, except to exempt machines. left out while
+    // unused, so that the record stays the same as without them
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_confirm_logins: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_hosts: Vec<crate::ssh_host::SshHost>,
 }
 
 impl SshLimits {
@@ -213,6 +220,12 @@ pub enum SshList {
     Confirmed,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub enum SshLogins {
+    Confirm(bool),
+    Hosts(Vec<crate::ssh_host::SshHost>),
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Action {
@@ -242,6 +255,9 @@ pub enum Action {
     SetSshKeys {
         list: SshList,
         keys: Option<Vec<String>>,
+    },
+    SetSshLogins {
+        change: SshLogins,
     },
     GetSshLimits,
     Quit,

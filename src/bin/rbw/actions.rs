@@ -145,6 +145,12 @@ pub fn set_ssh_keys(
     simple_action(rbw::protocol::Action::SetSshKeys { list, keys })
 }
 
+pub fn set_ssh_logins(
+    change: rbw::protocol::SshLogins,
+) -> anyhow::Result<()> {
+    simple_action(rbw::protocol::Action::SetSshLogins { change })
+}
+
 pub fn ssh_limits() -> anyhow::Result<rbw::protocol::SshLimits> {
     let mut sock = connect()?;
     sock.send(&rbw::protocol::Request::new(

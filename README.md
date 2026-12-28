@@ -197,6 +197,10 @@ configuration options:
 * `ssh_confirm_keys`: The SHA256 fingerprints of the ssh keys that need a
   confirmation for every signature, separated by commas. Defaults to none. See
   "SSH Agent" below.
+* `ssh_confirm_logins`: Set to `true` to confirm every ssh login, except to
+  exempt machines. Defaults to `false`. See "Confirming logins" below.
+* `ssh_hosts`: The names and host keys of the machines that you log in to, and
+  which of them are exempt. Defaults to none. See "Confirming logins" below.
 
 ### Touch ID
 
@@ -466,6 +470,103 @@ Host *
   IdentitiesOnly yes
   IdentityFile ~/.ssh/laptop.pub
 ```
+
+#### Confirming logins
+
+With one key for many machines, `ssh_confirm_keys` asks for all of them. The
+agent can instead ask by machine:
+
+```sh
+rbw config set ssh_confirm_logins true
+```
+
+It then asks before every login, in the same way as for `ssh_confirm_keys`.
+`ssh_hosts` gives machines a name for the prompt, and marks those that need no
+confirmation. Each entry is `name=` and the SHA256 fingerprint of a host key.
+`exempt:` in front turns off the prompt, and a user in front of the name limits
+the entry to that user:
+
+```sh
+rbw config set ssh_hosts "
+  server=SHA256:...
+  exempt:backup@server=SHA256:...
+  exempt:lab=SHA256:...
+"
+```
+
+Here a login to `lab` never asks. One to `server` asks unless it is as
+`backup`, and the prompt says `log in to "server" as "root"`. For a machine that
+is not listed, it shows the fingerprint of the host key. Entries are separated
+by commas, spaces or new lines, and the whole list is replaced each time. If
+several entries fit, one with a user counts more than one without, and asking
+counts more than an exemption: `exempt:server` and `root@server` together ask
+only for `root`.
+
+A machine usually has several host keys, and `ssh` can choose which one is
+used. List all of them. One that is missing only costs a prompt. `rbw ssh-hosts`
+finds them and changes only the entries of that machine:
+
+```sh
+rbw ssh-hosts add server
+rbw ssh-hosts add --exempt backup@server
+rbw ssh-hosts remove server
+```
+
+`add` takes the name as you would write it for `ssh`, and looks up the address
+and port in your ssh config. It never removes an entry, so after a machine got
+new host keys, use `remove` first. `remove` with a user removes only the entries
+for that user.
+
+The host keys come over the network from whatever answered. `add` shows whether
+they are in `known_hosts`, and adds nothing if one of them is different there.
+Something running as you can change that file, so check them before you type the
+master password, above all for an exempt machine. Compare them with what this
+prints on the machine itself:
+
+```sh
+for key in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$key"; done
+```
+
+A machine behind another one (`ProxyJump` or `ProxyCommand`) can't be asked like
+this. Pass its fingerprints with `--key`, which can be repeated.
+
+The agent recognizes a machine by its host key, in one of two ways. With
+OpenSSH 8.9 or later on both sides, the host key is part of the data that is
+signed, and the server refuses a signature that was made for another one. For
+other servers, such as older versions of OpenSSH or dropbear, the agent uses
+what `ssh` sends it before the login: the host key and the server's signature
+over the session, which the agent checks. This also needs OpenSSH 8.9 or later,
+but only on the client, and the servers need no special treatment.
+
+Every other login is one to an unknown machine, always asks and can't be
+exempted: those from clients that send neither, those with a certificate for
+the user or the host, and data that the agent can't read. For a server that is
+only recognized by its signature, the same goes for logins that come through a
+forwarded agent, and for host keys other than ed25519, ecdsa and rsa with SHA-2.
+
+Signatures made by `ssh-keygen -Y sign`, for example for git, are not logins
+and don't ask. A key in `ssh_confirm_keys` always asks, also for an exempt
+machine. When a login makes you unlock the agent, that is also the confirmation
+if the prompt named the machine. After the agent was started, it can only check
+the list once it is unlocked. If something changed the list to show another name,
+the agent refuses to unlock or asks again.
+
+Both settings are kept like `ssh_keys`: changing them needs the master password,
+and the prompt shows the new list. `rbw config unset ssh_confirm_logins` turns
+this off again, and `rbw config unset ssh_hosts` empties the list.
+
+A version of `rbw` without these settings ignores them, asks for no login, and
+forgets them when it next saves its record. Before you go back to one, unset
+both, which leaves the record as that version would write it. If you still want
+to be asked there, set `ssh_confirm_keys`.
+
+What this does not protect against: `ssh` can use an open connection again
+(`ControlMaster`), and only the first login on it is confirmed. An exempt
+machine that can log in to others with keys of its own is a way around the
+prompt. So is its host key: a program that runs as you and has the private host
+key of an exempt machine can make any login look like one to that machine. Only
+exempt machines that you trust as much as this computer. The prompt shows what is signed, but not what is done
+after the login.
 
 ### 2FA support
 

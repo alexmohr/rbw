@@ -199,6 +199,16 @@ async fn handle_request(
             .await?;
             true
         }
+        rbw::protocol::Action::SetSshLogins { change } => {
+            crate::actions::set_ssh_logins(
+                sock,
+                state.clone(),
+                &environment,
+                change.clone(),
+            )
+            .await?;
+            true
+        }
         rbw::protocol::Action::GetSshLimits => {
             crate::actions::get_ssh_limits(sock, state.clone()).await?;
             false

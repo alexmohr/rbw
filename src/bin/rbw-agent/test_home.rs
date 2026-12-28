@@ -1,5 +1,18 @@
 const CHILD: &str = "RBW_TEST_HOME";
 
+// An sshd that can log in the user who runs the tests. The one of macos only
+// starts a session as root, so there it has to be the one from homebrew.
+pub fn sshd() -> Option<&'static str> {
+    let paths = if cfg!(target_os = "macos") {
+        ["/opt/homebrew/sbin/sshd", "/usr/local/sbin/sshd"]
+    } else {
+        ["/usr/sbin/sshd", "/usr/bin/sshd"]
+    };
+    paths
+        .into_iter()
+        .find(|sshd| std::path::Path::new(sshd).exists())
+}
+
 // The agent finds its files through the environment, which is shared by all
 // tests, so this runs the test called `name` again in a process of its own
 // with an empty home, where it calls `f`.

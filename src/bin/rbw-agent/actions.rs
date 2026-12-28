@@ -1574,15 +1574,31 @@ pub async fn change_ssh_keys(
         ));
     }
 
+    let what = format!(
+        "{}{}",
+        ssh_list_change(list, keys.as_deref()),
+        shown.concat()
+    );
+    save_ssh_limits(state, environment, peer, &what, |limits| {
+        *limits.get_mut(list) = keys;
+    })
+    .await
+}
+
+async fn save_ssh_limits(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    peer: Option<crate::sock::Peer>,
+    what: &str,
+    change: impl FnOnce(&mut rbw::protocol::SshLimits) + Send,
+) -> anyhow::Result<()> {
     let requester = Requester::of(peer);
     let _prompt = PROMPT.lock().await;
     master_password_reprompt(
         state,
         environment,
         &format!(
-            "Type the master password to {}{}\n\nAsked for by: {}{}",
-            ssh_list_change(list, keys.as_deref()),
-            shown.concat(),
+            "Type the master password to {what}\n\nAsked for by: {}{}",
             requester.name,
             requester.started_by()
         ),
@@ -1592,7 +1608,7 @@ pub async fn change_ssh_keys(
     let index_file = gate_index_file().await?;
     // read again: another change may have been made while asking
     let mut limits = ssh_limits(state).await?;
-    *limits.get_mut(list) = keys;
+    change(&mut limits);
     let mut state = state.lock().await;
     let state = &mut *state;
     let Some(user_keys) = state.priv_key.as_ref() else {
@@ -1620,6 +1636,107 @@ fn ssh_list_change(
     }
 }
 
+pub async fn set_ssh_logins(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    change: rbw::protocol::SshLogins,
+) -> anyhow::Result<()> {
+    change_ssh_logins(&state, environment, sock.peer(), change).await?;
+    respond_ack(sock).await
+}
+
+pub async fn change_ssh_logins(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    peer: Option<crate::sock::Peer>,
+    change: rbw::protocol::SshLogins,
+) -> anyhow::Result<()> {
+    use rbw::protocol::SshLogins::{Confirm, Hosts};
+
+    unlock_state(
+        state.clone(),
+        environment,
+        peer,
+        Some("change how ssh logins are confirmed"),
+        None,
+    )
+    .await?;
+    let limits = ssh_limits(state).await?;
+    let (what, hosts) = match &change {
+        Confirm(confirm) if *confirm == limits.ssh_confirm_logins => {
+            return Ok(())
+        }
+        Confirm(false) => {
+            ("let the ssh agent log in without asking", &[][..])
+        }
+        Confirm(true) => (
+            "let the ssh agent ask before every login that is not exempt. \
+             Known machines:",
+            limits.ssh_hosts.as_slice(),
+        ),
+        Hosts(hosts) if *hosts == limits.ssh_hosts => return Ok(()),
+        Hosts(hosts) => {
+            // the name is what the user goes by in the prompt
+            for host in hosts {
+                let name =
+                    rbw::ssh_host::name(hosts, &host.fingerprint).unwrap();
+                if name != host.name {
+                    return Err(anyhow::anyhow!(
+                        "{} is listed as both {name} and {}",
+                        host.fingerprint,
+                        host.name
+                    ));
+                }
+            }
+            (
+                "change the machines that the ssh agent knows to:",
+                hosts.as_slice(),
+            )
+        }
+    };
+    let mut what = what.to_string();
+    if what.ends_with(':') && hosts.is_empty() {
+        what.push_str(" none");
+    }
+    for host in hosts {
+        what.push('\n');
+        what.push_str(&host.to_string());
+    }
+    save_ssh_limits(state, environment, peer, &what, |limits| match change {
+        Confirm(confirm) => limits.ssh_confirm_logins = confirm,
+        Hosts(hosts) => limits.ssh_hosts = hosts,
+    })
+    .await
+}
+
+// What to ask before a login, to finish "Type the master password to ...".
+// None if it needs no confirmation.
+fn login_to_confirm(
+    limits: &rbw::protocol::SshLimits,
+    login: Option<&crate::ssh_agent::Login>,
+) -> Option<String> {
+    let login = login.filter(|_| limits.ssh_confirm_logins)?;
+    let hosts = &limits.ssh_hosts;
+    let machine = match (&login.host_key, &login.user) {
+        (Some(host_key), Some(user))
+            if rbw::ssh_host::is_exempt(hosts, host_key, user) =>
+        {
+            return None
+        }
+        (Some(host_key), _) => rbw::ssh_host::name(hosts, host_key)
+            .map_or_else(
+                || format!("the unlisted machine {host_key}"),
+                |name| format!("\"{name}\""),
+            ),
+        (None, _) => "an unknown machine".to_string(),
+    };
+    let user = login.user.as_ref().map_or_else(String::new, |user| {
+        format!(" as \"{}\"", printable(user, 40))
+    });
+    Some(format!("log in to {machine}{user}"))
+}
+
 fn check_ssh_key_allowed(
     limits: &rbw::protocol::SshLimits,
     fingerprint: &str,
@@ -1641,24 +1758,45 @@ pub async fn find_ssh_private_key(
     request_public_key: ssh_agent_lib::ssh_key::PublicKey,
     // what the signature is for, to finish "sign with the key ..."
     used_for: &str,
+    // None if it is certainly not for a login
+    login: Option<&crate::ssh_agent::Login>,
 ) -> anyhow::Result<ssh_agent_lib::ssh_key::PrivateKey> {
     let fingerprint = ssh_fingerprint(&request_public_key);
-    let environment = {
+    let index_file = gate_index_file().await?;
+    let (environment, shown_login) = {
         let state = state.lock().await;
         // before the first unlock, this has to wait until after it
         if let Some(limits) = state.gate.ssh_limits() {
             check_ssh_key_allowed(limits, &fingerprint)?;
         }
         state.set_timeout();
-        state.last_environment().clone()
+        (
+            state.last_environment().clone(),
+            state.gate.ssh_limits().map_or_else(
+                || {
+                    crate::gate::unverified_ssh_limits(&index_file)
+                        .and_then(|limits| login_to_confirm(&limits, login))
+                },
+                |limits| login_to_confirm(limits, login),
+            ),
+        )
     };
-    let purpose = format!("sign with the ssh key {fingerprint} {used_for}");
+    let purpose = shown_login.as_ref().map_or_else(
+        || format!("sign with the ssh key {fingerprint} {used_for}"),
+        |login| format!("{login} with the ssh key {fingerprint}"),
+    );
     let confirmed =
         unlock_state(state.clone(), &environment, peer, Some(&purpose), None)
             .await?;
     // clients can ask for a signature with a key that was not listed
     let limits = ssh_limits(&state).await?;
     check_ssh_key_allowed(&limits, &fingerprint)?;
+    let confirm_key = limits.confirms(&fingerprint);
+    let login = login_to_confirm(&limits, login);
+    // before the first unlock, the prompt showed a list that could not be
+    // checked. that only counts if the real one says the same
+    let ask = (confirm_key && !confirmed)
+        || (login.is_some() && !(confirmed && login == shown_login));
 
     let request_bytes = request_public_key.to_bytes();
 
@@ -1697,7 +1835,7 @@ pub async fn find_ssh_private_key(
                         anyhow::anyhow!("Matching entry has no private key")
                     })?;
 
-                if limits.confirms(&fingerprint) && !confirmed {
+                if ask {
                     let name = decrypt_cipher(
                         state.clone(),
                         &environment,
@@ -1708,11 +1846,17 @@ pub async fn find_ssh_private_key(
                         crate::gate::Use::Release,
                     )
                     .await?;
-                    let what = format!(
-                        "sign with the ssh key \"{}\" {}",
-                        printable(&name, 60),
-                        printable(used_for, 60)
-                    );
+                    let what = match login {
+                        Some(login) if !confirm_key => login,
+                        login => format!(
+                            "sign with the ssh key \"{}\" {}",
+                            printable(&name, 60),
+                            login.map_or_else(
+                                || printable(used_for, 60),
+                                |login| format!("to {login}")
+                            )
+                        ),
+                    };
                     confirm_signature(&state, &environment, peer, &what)
                         .await
                         .context("the signature was not confirmed")?;

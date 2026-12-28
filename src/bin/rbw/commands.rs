@@ -1241,8 +1241,8 @@ pub fn config_show() -> anyhow::Result<()> {
         ssh_limits: crate::actions::ssh_limits()
             .inspect_err(|_| {
                 log::warn!(
-                    "ssh_keys and ssh_confirm_keys are only shown while the \
-                     agent is unlocked"
+                    "the ssh settings are only shown while the agent is \
+                     unlocked"
                 );
             })
             .ok(),
@@ -1263,11 +1263,43 @@ fn ssh_list(key: &str) -> Option<rbw::protocol::SshList> {
     }
 }
 
+// kept by the agent like the lists. None unsets it
+fn ssh_logins(
+    key: &str,
+    value: Option<&str>,
+) -> anyhow::Result<Option<rbw::protocol::SshLogins>> {
+    Ok(match key {
+        "ssh_confirm_logins" => Some(rbw::protocol::SshLogins::Confirm(
+            value
+                .map_or(Ok(false), str::parse)
+                .context("failed to parse value for ssh_confirm_logins")?,
+        )),
+        "ssh_hosts" => Some(rbw::protocol::SshLogins::Hosts(
+            parse_ssh_hosts(value.unwrap_or_default())?,
+        )),
+        _ => None,
+    })
+}
+
+fn parse_ssh_hosts(
+    value: &str,
+) -> anyhow::Result<Vec<rbw::ssh_host::SshHost>> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|host| !host.is_empty())
+        .map(|host| host.parse().map_err(|e| anyhow::anyhow!("{e}")))
+        .collect()
+}
+
 pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
     if let Some(list) = ssh_list(key) {
         let keys = parse_ssh_keys(value)?;
         ensure_agent()?;
         return crate::actions::set_ssh_keys(list, Some(keys));
+    }
+    if let Some(change) = ssh_logins(key, Some(value))? {
+        ensure_agent()?;
+        return crate::actions::set_ssh_logins(change);
     }
 
     let mut config = rbw::config::Config::load_unpinned()
@@ -1358,6 +1390,10 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         ensure_agent()?;
         return crate::actions::set_ssh_keys(list, None);
     }
+    if let Some(change) = ssh_logins(key, None)? {
+        ensure_agent()?;
+        return crate::actions::set_ssh_logins(change);
+    }
 
     let mut config = rbw::config::Config::load_unpinned()
         .unwrap_or_else(|_| rbw::config::Config::new());
@@ -1390,6 +1426,79 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+pub fn ssh_hosts_add(
+    machine: &str,
+    exempt: bool,
+    mut keys: Vec<String>,
+) -> anyhow::Result<()> {
+    use crate::ssh_hosts::Known;
+
+    split_machine(machine)?;
+    if keys.is_empty() {
+        let found = crate::ssh_hosts::scan(machine, &[])?;
+        println!("Host keys of {machine}:");
+        for key in &found {
+            let known = match key.known {
+                Known::Same => "the same as in known_hosts",
+                Known::New => "not in known_hosts",
+                Known::Different => "DIFFERENT from the one in known_hosts",
+            };
+            println!("  {} {} ({known})", key.fingerprint, key.kind);
+        }
+        if found.iter().any(|key| key.known == Known::Different) {
+            return Err(anyhow::anyhow!(
+                "{machine} may be another machine than before, so nothing \
+                 was added. If you know that its key has changed, correct \
+                 known_hosts or use --key"
+            ));
+        }
+        println!(
+            "To be sure that they are right, compare them with what this \
+             prints on the machine itself:\n  {}",
+            crate::ssh_hosts::SHOW_KEYS
+        );
+        keys = found.into_iter().map(|key| key.fingerprint).collect();
+    }
+    let exempt = if exempt { "exempt:" } else { "" };
+    let new = keys
+        .iter()
+        .map(|key| format!("{exempt}{machine}={key}").parse())
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    change_ssh_hosts(|hosts| {
+        crate::ssh_hosts::add(hosts, new);
+        Ok(())
+    })
+}
+
+pub fn ssh_hosts_remove(machine: &str) -> anyhow::Result<()> {
+    let (user, name) = split_machine(machine)?;
+    change_ssh_hosts(|hosts| {
+        if crate::ssh_hosts::remove(hosts, user, name) {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("{machine} is not in ssh_hosts"))
+        }
+    })
+}
+
+fn split_machine(machine: &str) -> anyhow::Result<(Option<&str>, &str)> {
+    rbw::ssh_host::split_user(machine)
+        .map_err(|why| anyhow::anyhow!("{why}: {machine}"))
+}
+
+fn change_ssh_hosts(
+    change: impl FnOnce(&mut Vec<rbw::ssh_host::SshHost>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    ensure_agent()?;
+    crate::actions::unlock(Some(
+        "change the machines that the ssh agent knows",
+    ))?;
+    let mut hosts = crate::actions::ssh_limits()?.ssh_hosts;
+    change(&mut hosts)?;
+    crate::actions::set_ssh_logins(rbw::protocol::SshLogins::Hosts(hosts))
 }
 
 fn clipboard_store(val: &str) -> anyhow::Result<()> {
@@ -3275,6 +3384,23 @@ mod test {
         for invalid in ["laptop", "SHA256:AAAA", sha512.as_str()] {
             parse_ssh_keys(&format!("{a},{invalid}")).unwrap_err();
         }
+    }
+
+    #[test]
+    fn parses_ssh_hosts() {
+        let key = format!("SHA256:{}", "A".repeat(43));
+        let hosts = [
+            format!("server={key}"),
+            format!("exempt:backup@server={key}"),
+        ];
+        for separator in [",", ", ", "\n"] {
+            let parsed = parse_ssh_hosts(&hosts.join(separator)).unwrap();
+            let parsed: Vec<_> =
+                parsed.iter().map(ToString::to_string).collect();
+            assert_eq!(parsed, hosts);
+        }
+        assert_eq!(parse_ssh_hosts("").unwrap().len(), 0);
+        parse_ssh_hosts(&format!("{},server", hosts[0])).unwrap_err();
     }
 
     fn ssh_keygen(args: &[&str]) -> (String, String) {

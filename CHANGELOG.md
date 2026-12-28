@@ -28,6 +28,11 @@
   installed where only root can write, with build provenance attestations. The
   macOS one includes a `pinentry-mac` that loads only libraries of the system.
   See "Release archives of this fork" in the README.
+* `rbw config set ssh_confirm_logins true` makes the ssh agent ask before every
+  login, except to the machines that `ssh_hosts` marks as exempt. See
+  "Confirming logins" in the README.
+* `rbw ssh-hosts add <name>` and `rbw ssh-hosts remove <name>` change the
+  entries of one machine in `ssh_hosts`. `add` looks up its host keys.
 
 ## Changed
 
