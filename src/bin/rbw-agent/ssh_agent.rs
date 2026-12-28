@@ -1131,7 +1131,7 @@ mod test {
 
     fn private_key(algorithm: &str) -> ssh_agent_lib::ssh_key::PrivateKey {
         ssh_agent_lib::ssh_key::PrivateKey::random(
-            &mut rand_8::rngs::OsRng,
+            &mut ssh_agent_lib::ssh_key::rand_core::OsRng,
             ssh_agent_lib::ssh_key::Algorithm::new(algorithm).unwrap(),
         )
         .unwrap()
