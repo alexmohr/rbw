@@ -47,18 +47,13 @@ async fn response(
         // the user takes a moment
         _ if server.polls == 1 => serde_json::json!({ "id": id }),
         Phone::Approves(byte) => {
-            let public_key = rsa::RsaPublicKey::from_public_key_der(
+            let public_key = rsa::PublicKey::from_public_key_der(
                 &rbw::base64::decode(request["publicKey"].as_str().unwrap())
                     .unwrap(),
             )
             .unwrap();
-            let key = public_key
-                .encrypt(
-                    &mut rand_8::rngs::OsRng,
-                    rsa::Oaep::new::<sha1::Sha1>(),
-                    &[byte; 64],
-                )
-                .unwrap();
+            let key =
+                public_key.oaep_encrypt::<sha1::Sha1>(&[byte; 64]).unwrap();
             serde_json::json!({
                 "id": id,
                 "requestApproved": true,
