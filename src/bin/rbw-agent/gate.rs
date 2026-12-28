@@ -336,6 +336,17 @@ fn load(
     ))
 }
 
+// what the record says before the vault key is there to check it. only to show
+// to the user, never to decide anything
+pub fn unverified_ssh_limits(
+    file: &std::path::Path,
+) -> Option<rbw::protocol::SshLimits> {
+    let stored: Stored =
+        serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let index: Index = serde_json::from_str(&stored.payload).ok()?;
+    Some(index.ssh_limits)
+}
+
 // fails unless the record of the vault was made with this key. unlike the
 // vault itself, the record never comes from the server
 pub fn check_key(
@@ -438,15 +449,14 @@ impl Gate {
                         return Err(anyhow::anyhow!(
                         "the agent has no trusted record of the vault. run \
                          `rbw purge` and `rbw login` to create one, and set \
-                         ssh_keys and ssh_confirm_keys again if you use them"
+                         the ssh settings again if you use them"
                     ))
                     }
                     Err(e) => return Err(e.context(
                         "the agent's record of the vault can't be trusted. \
                          if you didn't expect this, something changed it; \
                          run `rbw purge` and `rbw login` to start over, and \
-                         set ssh_keys and ssh_confirm_keys again if you use \
-                         them",
+                         set the ssh settings again if you use them",
                     )),
                 };
             self.index = Some(index);

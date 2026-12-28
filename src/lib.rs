@@ -16,4 +16,5 @@ pub mod policy;
 mod prelude;
 pub mod protocol;
 pub mod pwgen;
+pub mod ssh_host;
 pub mod wordlist;

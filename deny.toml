@@ -24,7 +24,8 @@ ignore = [
     "RUSTSEC-2026-0620",
     # timing leaks in crypto-bigint, which we only get through the ecdsa
     # curves of ssh-key. the ssh agent signs with ed25519 and rsa keys only
-    # and refuses the others. goes away with ssh-agent-lib 0.6
+    # and refuses the others. it checks the signatures of ecdsa host keys,
+    # but that involves no secret. goes away with ssh-agent-lib 0.6
     "RUSTSEC-2026-0387",
 ]
 

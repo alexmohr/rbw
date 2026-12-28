@@ -6,6 +6,7 @@ use clap::{CommandFactory as _, Parser as _};
 mod actions;
 mod commands;
 mod sock;
+mod ssh_hosts;
 
 #[derive(Debug, clap::Args)]
 struct FindArgs {
@@ -256,6 +257,19 @@ enum Opt {
         find_args: FindArgs,
     },
 
+    #[command(
+        name = "ssh-hosts",
+        about = "Change the machines that the ssh agent knows",
+        long_about = "Change the machines that the ssh agent knows\n\n\
+            This adds to or removes from ssh_hosts, which `rbw config show` \
+            shows. The agent asks for the master password and shows the new \
+            list."
+    )]
+    SshHosts {
+        #[command(subcommand)]
+        change: SshHosts,
+    },
+
     #[command(about = "View the password history for a given entry")]
     History {
         #[command(flatten)]
@@ -298,6 +312,9 @@ impl Opt {
             Self::Edit { .. } => "edit".to_string(),
             Self::Remove { .. } => "remove".to_string(),
             Self::Reprompt { .. } => "reprompt".to_string(),
+            Self::SshHosts { change } => {
+                format!("ssh-hosts {}", change.subcommand_name())
+            }
             Self::History { .. } => "history".to_string(),
             Self::Lock => "lock".to_string(),
             Self::Purge => "purge".to_string(),
@@ -342,6 +359,49 @@ impl Config {
             Self::Show => "show",
             Self::Set { .. } => "set",
             Self::Unset { .. } => "unset",
+        }
+        .to_string()
+    }
+}
+
+#[derive(Debug, clap::Parser)]
+enum SshHosts {
+    #[command(
+        about = "Add the host keys of a machine",
+        long_about = "Add the host keys of a machine\n\n\
+            Asks the machine for its host keys, compares them with \
+            known_hosts and shows them. Check them before you type the \
+            master password."
+    )]
+    Add {
+        #[arg(
+            value_name = "[USER@]NAME",
+            help = "The machine, as you would write it for ssh. With a \
+                user, the entry is only for logins as that user"
+        )]
+        machine: String,
+        #[arg(long, help = "Don't ask before logins to it")]
+        exempt: bool,
+        #[arg(
+            long = "key",
+            value_name = "FINGERPRINT",
+            help = "SHA256 fingerprint of a host key, to use instead of \
+                asking the machine, can be repeated"
+        )]
+        keys: Vec<String>,
+    },
+    #[command(about = "Remove a machine, or only its entries for one user")]
+    Remove {
+        #[arg(value_name = "[USER@]NAME", help = "Machine in ssh_hosts")]
+        machine: String,
+    },
+}
+
+impl SshHosts {
+    fn subcommand_name(&self) -> String {
+        match self {
+            Self::Add { .. } => "add",
+            Self::Remove { .. } => "remove",
         }
         .to_string()
     }
@@ -512,6 +572,16 @@ fn main() {
             find_args.folder.as_deref(),
             find_args.ignorecase,
         ),
+        Opt::SshHosts { change } => match change {
+            SshHosts::Add {
+                machine,
+                exempt,
+                keys,
+            } => commands::ssh_hosts_add(&machine, exempt, keys),
+            SshHosts::Remove { machine } => {
+                commands::ssh_hosts_remove(&machine)
+            }
+        },
         Opt::History { find_args } => commands::history(
             find_args.needle,
             find_args.user.as_deref(),
