@@ -1,7 +1,8 @@
 // Finds out which programs are behind a request, to show in the prompts.
 //
 // These are hints. A program can pick its own name and arguments, and nothing
-// here is used to decide what is allowed.
+// here is used to decide what is allowed, except for `parent` and `version`,
+// which come from the kernel.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -38,6 +39,10 @@ pub fn is_remote(chain: &[String]) -> bool {
         matches!(name.as_str(), "sshd" | "sshd-session" | "mosh-server")
     })
 }
+
+pub use sys::parent;
+#[cfg(target_os = "macos")]
+pub use sys::version;
 
 fn name(pid: u32) -> Option<String> {
     let exe = sys::exe(pid)
@@ -122,6 +127,36 @@ mod sys {
 
     pub fn parent(pid: u32) -> Option<u32> {
         info(pid).map(|info| info.ppid)
+    }
+
+    // proc_uniqidentifierinfo from sys/proc_info_private.h
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UniqueInfo {
+        uuid: [u8; 16],
+        unique_id: u64,
+        parent_unique_id: u64,
+        version: u32,
+        original_parent_version: u32,
+        reserved: [u64; 2],
+    }
+    const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
+    // the same number as in an audit token
+    pub fn version(pid: u32) -> Option<u32> {
+        let mut info = std::mem::MaybeUninit::<UniqueInfo>::zeroed();
+        let size = libc::c_int::try_from(size_of::<UniqueInfo>()).ok()?;
+        // safety: writes at most size bytes, and all bit patterns are valid
+        unsafe {
+            let len = libc::proc_pidinfo(
+                i32::try_from(pid).ok()?,
+                PROC_PIDUNIQIDENTIFIERINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            );
+            (len == size).then(|| info.assume_init().version)
+        }
     }
 
     pub fn comm(pid: u32) -> Option<String> {

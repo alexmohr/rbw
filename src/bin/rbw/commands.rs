@@ -1501,6 +1501,44 @@ fn change_ssh_hosts(
     crate::actions::set_ssh_logins(rbw::protocol::SshLogins::Hosts(hosts))
 }
 
+pub fn ssh_approve(
+    mut hosts: Vec<String>,
+    max_seconds: u64,
+    command: &[std::ffi::OsString],
+) -> anyhow::Result<()> {
+    hosts.sort();
+    hosts.dedup();
+    ensure_agent()?;
+    let approval = crate::actions::ssh_approve(rbw::protocol::SshApproval {
+        hosts,
+        command: shown_command(command),
+        max_seconds,
+    })?;
+    let status = crate::wrapper::run(command)?;
+    drop(approval);
+    crate::wrapper::exit_like(status)
+}
+
+// quoted, so that an argument can't look like several
+fn shown_command(command: &[std::ffi::OsString]) -> String {
+    let shown: Vec<_> = command
+        .iter()
+        .map(|arg| {
+            let arg = arg.to_string_lossy();
+            if !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_./:=,+@%".contains(c))
+            {
+                arg.to_string()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect();
+    shown.join(" ")
+}
+
 fn clipboard_store(val: &str) -> anyhow::Result<()> {
     ensure_agent()?;
     crate::actions::clipboard_store(val)?;

@@ -9,6 +9,7 @@ pub struct State {
     pub notifications_handler: crate::notifications::Handler,
     // what may be decrypted without asking the user
     pub gate: crate::gate::Gate,
+    pub ssh_approvals: Vec<crate::approval::Approval>,
 
     // this is stored here specifically for the use of the ssh agent, because
     // requests made to the ssh agent don't include an environment, and so we
@@ -44,7 +45,22 @@ impl State {
     pub fn clear(&mut self) {
         self.priv_key = None;
         self.org_keys = None;
+        self.ssh_approvals.clear();
         self.timeout.clear();
+    }
+
+    // for when nothing used the agent for a while. a command that was
+    // approved may still need it
+    pub fn timed_out(&mut self) {
+        if self
+            .ssh_approvals
+            .iter()
+            .any(crate::approval::Approval::is_active)
+        {
+            self.set_timeout();
+        } else {
+            self.clear();
+        }
     }
 
     pub fn set_sync_timeout(&self) {

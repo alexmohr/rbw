@@ -568,6 +568,45 @@ key of an exempt machine can make any login look like one to that machine. Only
 exempt machines that you trust as much as this computer. The prompt shows what is signed, but not what is done
 after the login.
 
+#### Approving a command
+
+A script that logs in many times would ask every time. `rbw ssh-approve` asks
+once and then runs it:
+
+```sh
+rbw ssh-approve --host server --host lab -- ./deploy.sh all
+```
+
+The prompt shows the machines, the command and what started it. Until the
+command ends, it and the processes that it started can log in to these machines
+without another prompt, as often as they want. The names have to be in
+`ssh_hosts`. `--host deploy@server` approves only logins as `deploy`; without a
+user, it is all of them. Every other login asks as before: as another user, to
+another machine or an unknown one, with a key in `ssh_confirm_keys`, or by a
+process that the command didn't start. If you refuse, the command doesn't run
+and the exit status is 1. Otherwise it is that of the command, which also gets
+the terminal, the input and the signals. While `ssh_confirm_logins` is off, the
+command runs without a prompt.
+
+If something is in doubt, the login asks. That is so for a process whose parent
+has exited, such as a daemon, and for requests that come from another machine
+through a forwarded agent.
+
+The agent does not lock itself while the command runs, also if `lock_timeout`
+passes. That time starts again when the command ends. So that a command that
+hangs doesn't keep the vault open, the approval ends after an hour, or after
+the number of seconds in `--max-time`, at most a day. The command goes on, but
+its logins ask again. `rbw lock`, a logout, stopping the agent and changing one
+of the ssh settings end the approval at once.
+
+What this does not protect against: the approval is for whatever the command
+does, and a user that may use `sudo` on the machine can become another one
+there. Something running as you can change the script before or while it runs,
+or make one of its processes do something else, for example with a debugger. The
+agent can't check that the command in the prompt is the one that is run.
+Connections that the command opened stay open after it ends if it leaves them
+running (`ControlPersist`).
+
 ### 2FA support
 
 `rbw` supports the following 2FA mechanisms :

@@ -43,8 +43,22 @@ impl Peer {
         })
     }
 
+    // the process that has this pid now
+    #[cfg(target_os = "macos")]
+    pub fn current(pid: u32) -> Option<Self> {
+        Some(Self {
+            pid,
+            generation: u64::from(crate::process::version(pid)?),
+        })
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn new(_sock: &tokio::net::UnixStream, pid: u32) -> Option<Self> {
+        Self::current(pid)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn current(pid: u32) -> Option<Self> {
         // field 22, the start time, counted from the end because the
         // command name in field 2 can contain anything
         let stat =
@@ -71,6 +85,14 @@ impl Sock {
     // the process on the other end, to tell the user who is asking
     pub fn peer(&self) -> Option<Peer> {
         Peer::of(&self.0)
+    }
+
+    // returns when the other end is gone
+    pub async fn closed(&mut self) {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut buf = [0; 64];
+        while self.0.read(&mut buf).await.is_ok_and(|len| len > 0) {}
     }
 
     pub async fn send(

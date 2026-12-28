@@ -245,6 +245,7 @@ async fn unlock(
             sync_timeout_duration: hour,
             notifications_handler: crate::notifications::Handler::new(),
             gate: crate::gate::Gate::default(),
+            ssh_approvals: vec![],
             last_environment: rbw::protocol::Environment::default(),
             #[cfg(feature = "clipboard")]
             clipboard: None,

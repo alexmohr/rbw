@@ -33,6 +33,8 @@
   "Confirming logins" in the README.
 * `rbw ssh-hosts add <name>` and `rbw ssh-hosts remove <name>` change the
   entries of one machine in `ssh_hosts`. `add` looks up its host keys.
+* `rbw ssh-approve --host <name> -- <command>` asks once for all logins of a
+  command. See "Approving a command" in the README.
 
 ## Changed
 

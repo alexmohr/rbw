@@ -151,6 +151,13 @@ pub fn set_ssh_logins(
     simple_action(rbw::protocol::Action::SetSshLogins { change })
 }
 
+/// The approval ends when the returned connection is closed.
+pub fn ssh_approve(
+    request: rbw::protocol::SshApproval,
+) -> anyhow::Result<crate::sock::Sock> {
+    action(rbw::protocol::Action::SshApprove(request))
+}
+
 pub fn ssh_limits() -> anyhow::Result<rbw::protocol::SshLimits> {
     let mut sock = connect()?;
     sock.send(&rbw::protocol::Request::new(
@@ -185,14 +192,20 @@ pub fn version() -> anyhow::Result<u32> {
     }
 }
 
-fn simple_action(action: rbw::protocol::Action) -> anyhow::Result<()> {
+fn simple_action(request: rbw::protocol::Action) -> anyhow::Result<()> {
+    action(request).map(|_| ())
+}
+
+fn action(
+    action: rbw::protocol::Action,
+) -> anyhow::Result<crate::sock::Sock> {
     let mut sock = connect()?;
 
     sock.send(&rbw::protocol::Request::new(get_environment(), action))?;
 
     let res = sock.recv()?;
     match res {
-        rbw::protocol::Response::Ack => Ok(()),
+        rbw::protocol::Response::Ack => Ok(sock),
         rbw::protocol::Response::Error { error } => {
             Err(anyhow::anyhow!("{error}"))
         }

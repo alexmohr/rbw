@@ -66,7 +66,7 @@ impl Timeout {
 // tokio's timers don't advance while the machine is suspended, which would
 // leave the agent unlocked for the rest of the timeout after a wakeup. the
 // wall clock keeps going, so check it once a second instead
-async fn sleep_wall_clock(dur: std::time::Duration) {
+pub async fn sleep_wall_clock(dur: std::time::Duration) {
     let start = std::time::SystemTime::now();
     loop {
         match start.elapsed() {

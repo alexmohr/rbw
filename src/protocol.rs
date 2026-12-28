@@ -22,8 +22,9 @@ pub const VERSION: u32 = {
 // `entry_key` in `Encrypt` would use the wrong key without an error, and one
 // that doesn't know `purpose` in `Unlock` would not show it. A client that
 // doesn't know `Notice` would take it for the answer. An agent that doesn't
-// know the ssh logins would not ask about them.
-const REVISION: u32 = 5;
+// know the ssh logins would not ask about them, and one that doesn't know
+// `SshApprove` would refuse it.
+const REVISION: u32 = 6;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Request {
@@ -226,6 +227,19 @@ pub enum SshLogins {
     Hosts(Vec<crate::ssh_host::SshHost>),
 }
 
+// in seconds
+pub const MAX_APPROVAL: u64 = 24 * 60 * 60;
+
+// Covers the ssh logins of a command for as long as the connection is open.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct SshApproval {
+    // `[user@]name`, with names from `ssh_hosts`
+    pub hosts: Vec<String>,
+    // to show in the prompt
+    pub command: String,
+    pub max_seconds: u64,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Action {
@@ -260,6 +274,7 @@ pub enum Action {
         change: SshLogins,
     },
     GetSshLimits,
+    SshApprove(SshApproval),
     Quit,
     Version,
 }
