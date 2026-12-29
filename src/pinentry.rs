@@ -43,6 +43,9 @@ pub async fn getpin_unless<T>(
     grab: bool,
     other: impl std::future::Future<Output = T> + Send,
 ) -> Result<Answer<T>> {
+    if !fits(desc) {
+        return Err(Error::PinentryPromptTooLong);
+    }
     let mut opts = tokio::process::Command::new(pinentry);
     opts.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
@@ -180,6 +183,15 @@ async fn stop(child: &mut tokio::process::Child) {
     {
         let _ = child.kill().await;
     }
+}
+
+// pinentry reads lines of at most 1002 bytes with their line end, and exits
+// when it gets a longer one
+const MAX_LINE: usize = 1000;
+
+/// Whether pinentry can show this description.
+pub fn fits(desc: &str) -> bool {
+    "SETDESC ".len() + escape(desc).len() <= MAX_LINE
 }
 
 // pinentry decodes percent escapes, and a raw newline would start another
@@ -347,5 +359,28 @@ fn test_read_password() {
             let len = read_password(4, &mut buf, &input[..]).await.unwrap();
             assert_eq!(&buf[0..len], &output[..]);
         });
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[tokio::test]
+    async fn too_long_prompt_is_an_error() {
+        let longest = "\n".repeat(330);
+        assert!(fits(&longest));
+        let desc = format!("{longest}\n");
+        assert!(!fits(&desc));
+        let res = getpin(
+            "/nonexistent",
+            "Master Password",
+            &desc,
+            None,
+            &crate::protocol::Environment::default(),
+            false,
+        )
+        .await;
+        assert!(matches!(res, Err(Error::PinentryPromptTooLong)));
     }
 }

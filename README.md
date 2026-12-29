@@ -502,6 +502,10 @@ several entries fit, one with a user counts more than one without, and asking
 counts more than an exemption: `exempt:server` and `root@server` together ask
 only for `root`.
 
+The prompt for the master password shows the entries that are added or removed.
+If they are too many, it shows only the names and how many host keys each has,
+exempt ones first. To see the keys too, make the change in smaller steps.
+
 A machine usually has several host keys, and `ssh` can choose which one is
 used. List all of them. One that is missing only costs a prompt. `rbw ssh-hosts`
 finds them and changes only the entries of that machine:

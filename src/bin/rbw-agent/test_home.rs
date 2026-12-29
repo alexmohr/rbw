@@ -43,3 +43,20 @@ pub fn run(name: &str, f: impl FnOnce(&std::path::Path)) {
     );
     assert!(dir.path().join("done").exists());
 }
+
+// Call this before anything can ask for a password: with the pinentry of a
+// policy, whoever runs the tests would see a real dialog.
+pub fn assert_pinentry(fake: &std::path::Path) {
+    let config = rbw::config::Config::load().unwrap();
+    assert_eq!(std::path::Path::new(&config.pinentry), fake);
+}
+
+#[test]
+fn ignores_the_policy_of_this_computer() {
+    run("test_home::ignores_the_policy_of_this_computer", |_| {
+        assert_eq!(
+            rbw::policy::Policy::load().unwrap(),
+            rbw::policy::Policy::default()
+        );
+    });
+}

@@ -204,6 +204,9 @@ pub enum Error {
     #[error("pinentry error: {error}")]
     PinentryErrorMessage { error: String },
 
+    #[error("the prompt is too long for pinentry")]
+    PinentryPromptTooLong,
+
     #[error("error reading pinentry output")]
     PinentryReadOutput { source: tokio::io::Error },
 
