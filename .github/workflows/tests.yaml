@@ -58,8 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v3
       - uses: dtolnay/rust-toolchain@stable
-      # the sshd of macos only starts sessions as root, so tests would skip
-      - run: brew install openssh
+      - run: .github/openssh-macos.sh
       - run: cargo test --all-features
   lint:
     runs-on: ubuntu-latest
