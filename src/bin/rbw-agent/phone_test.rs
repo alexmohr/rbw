@@ -204,6 +204,7 @@ async fn unlock(
     config.pinentry = pinentry.to_str().unwrap().to_string();
     config.phone_unlock = true;
     config.save().unwrap();
+    crate::test_home::assert_pinentry(&pinentry);
 
     let mut password = rbw::locked::Vec::new();
     password.extend(PASSWORD.bytes());

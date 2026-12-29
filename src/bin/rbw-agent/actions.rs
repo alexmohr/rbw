@@ -698,9 +698,6 @@ fn unlock_desc(
     }
     desc.push_str("\n\nAsked for by: ");
     desc.push_str(&requester.name);
-    if purpose.is_none() {
-        desc.push_str(", which gave no reason");
-    }
     desc.push_str(&requester.started_by());
     desc
 }
@@ -1585,31 +1582,37 @@ pub async fn change_ssh_keys(
         ssh_list_change(list, keys.as_deref()),
         shown.concat()
     );
-    save_ssh_limits(state, environment, peer, &what, |limits| {
+    save_ssh_limits(state, environment, peer, &[what], |limits| {
         *limits.get_mut(list) = keys;
     })
     .await
 }
 
+// `what` is the same text in versions that get shorter, for pinentry
 async fn save_ssh_limits(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
     peer: Option<crate::sock::Peer>,
-    what: &str,
+    what: &[String],
     change: impl FnOnce(&mut rbw::protocol::SshLimits) + Send,
 ) -> anyhow::Result<()> {
     let requester = Requester::of(peer);
+    let desc = what
+        .iter()
+        .map(|what| {
+            format!(
+                "Type the master password to {what}\n\nAsked for by: {}{}",
+                requester.name,
+                requester.started_by()
+            )
+        })
+        .find(|desc| rbw::pinentry::fits(desc))
+        .context(
+            "this is too much to show in one prompt. make the change in \
+             smaller steps",
+        )?;
     let _prompt = PROMPT.lock().await;
-    master_password_reprompt(
-        state,
-        environment,
-        &format!(
-            "Type the master password to {what}\n\nAsked for by: {}{}",
-            requester.name,
-            requester.started_by()
-        ),
-    )
-    .await?;
+    master_password_reprompt(state, environment, &desc).await?;
 
     let index_file = gate_index_file().await?;
     // read again: another change may have been made while asking
@@ -1672,18 +1675,26 @@ pub async fn change_ssh_logins(
     )
     .await?;
     let limits = ssh_limits(state).await?;
-    let (what, hosts) = match &change {
+    let what = match &change {
         Confirm(confirm) if *confirm == limits.ssh_confirm_logins => {
             return Ok(())
         }
         Confirm(false) => {
-            ("let the ssh agent log in without asking", &[][..])
+            vec!["let the ssh agent log in without asking".to_string()]
         }
-        Confirm(true) => (
-            "let the ssh agent ask before every login that is not exempt. \
-             Known machines:",
-            limits.ssh_hosts.as_slice(),
-        ),
+        Confirm(true) => {
+            let what = "let the ssh agent ask before every login that is \
+                        not exempt. Known machines:";
+            if limits.ssh_hosts.is_empty() {
+                vec![format!("{what} none")]
+            } else {
+                let hosts: Vec<_> = limits.ssh_hosts.iter().collect();
+                vec![
+                    format!("{what}{}", host_lines("", &hosts)),
+                    format!("{what} {}", host_names(&hosts)),
+                ]
+            }
+        }
         Hosts(hosts) if *hosts == limits.ssh_hosts => return Ok(()),
         Hosts(hosts) => {
             // the name is what the user goes by in the prompt
@@ -1698,25 +1709,80 @@ pub async fn change_ssh_logins(
                     ));
                 }
             }
-            (
-                "change the machines that the ssh agent knows to:",
-                hosts.as_slice(),
-            )
+            ssh_hosts_change(&limits.ssh_hosts, hosts)
         }
     };
-    let mut what = what.to_string();
-    if what.ends_with(':') && hosts.is_empty() {
-        what.push_str(" none");
-    }
-    for host in hosts {
-        what.push('\n');
-        what.push_str(&host.to_string());
-    }
     save_ssh_limits(state, environment, peer, &what, |limits| match change {
         Confirm(confirm) => limits.ssh_confirm_logins = confirm,
         Hosts(hosts) => limits.ssh_hosts = hosts,
     })
     .await
+}
+
+// In full, and shorter for when that is too much for a prompt.
+fn ssh_hosts_change(
+    old: &[rbw::ssh_host::SshHost],
+    new: &[rbw::ssh_host::SshHost],
+) -> Vec<String> {
+    let what = "change the machines that the ssh agent knows.";
+    let added = only_in(new, old);
+    let removed = only_in(old, new);
+    if added.is_empty() && removed.is_empty() {
+        return vec![format!("{what} Only their order is different")];
+    }
+    let mut short = what.to_string();
+    for (verb, hosts) in [("\nAdd: ", &added), ("\nRemove: ", &removed)] {
+        if !hosts.is_empty() {
+            short.push_str(verb);
+            short.push_str(&host_names(hosts));
+        }
+    }
+    vec![
+        format!(
+            "{what}{}{}",
+            host_lines("Add ", &added),
+            host_lines("Remove ", &removed)
+        ),
+        short,
+    ]
+}
+
+fn only_in<'a>(
+    these: &'a [rbw::ssh_host::SshHost],
+    others: &[rbw::ssh_host::SshHost],
+) -> Vec<&'a rbw::ssh_host::SshHost> {
+    these.iter().filter(|host| !others.contains(host)).collect()
+}
+
+fn host_lines(verb: &str, hosts: &[&rbw::ssh_host::SshHost]) -> String {
+    let lines: Vec<_> =
+        hosts.iter().map(|host| format!("\n{verb}{host}")).collect();
+    lines.concat()
+}
+
+// Without the host keys, but with how many there are. Those that never ask
+// come first, because they matter the most.
+fn host_names(hosts: &[&rbw::ssh_host::SshHost]) -> String {
+    let mut machines = std::collections::BTreeMap::new();
+    for host in hosts {
+        let entry = host.to_string();
+        let machine = entry
+            .split_once('=')
+            .map_or(entry.as_str(), |(machine, _)| machine);
+        *machines
+            .entry((!host.exempt, machine.to_string()))
+            .or_insert(0) += 1;
+    }
+    let machines: Vec<_> = machines
+        .into_iter()
+        .map(|((_, machine), keys)| {
+            format!(
+                "{machine} ({keys} key{})",
+                if keys == 1 { "" } else { "s" }
+            )
+        })
+        .collect();
+    machines.join(", ")
 }
 
 // Asks once, and then lets the processes that the client starts log in for as
@@ -2019,6 +2085,65 @@ mod test {
         assert_eq!(printable("abcd", 3), "abc...");
     }
 
+    fn hosts(entries: &[(&str, u8)]) -> Vec<rbw::ssh_host::SshHost> {
+        entries
+            .iter()
+            .map(|(machine, key)| {
+                let key = rbw::base64::encode([*key; 32]);
+                let key = key.trim_end_matches('=');
+                format!("{machine}=SHA256:{key}").parse().unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn small_change_of_the_ssh_hosts_is_shown_in_full() {
+        let old = hosts(&[("a", 1), ("b", 2)]);
+        let new = hosts(&[("a", 1), ("exempt:root@c", 3)]);
+        let what = ssh_hosts_change(&old, &new);
+        assert!(rbw::pinentry::fits(&what[0]));
+        assert_eq!(
+            what[0],
+            format!(
+                "change the machines that the ssh agent knows.\n\
+                 Add {}\nRemove {}",
+                new[1], old[1]
+            )
+        );
+        assert_eq!(
+            what[1],
+            "change the machines that the ssh agent knows.\n\
+             Add: exempt:root@c (1 key)\nRemove: b (1 key)"
+        );
+        let swapped = [old[1].clone(), old[0].clone()];
+        assert!(ssh_hosts_change(&old, &swapped)[0].contains("order"));
+    }
+
+    #[test]
+    fn many_ssh_hosts_still_fit_in_the_prompt() {
+        let mut entries: Vec<_> = (0..20)
+            .flat_map(|n| {
+                [
+                    (format!("machine-{n}"), n),
+                    (format!("machine-{n}"), n + 100),
+                ]
+            })
+            .collect();
+        entries.push(("exempt:agent@machine-0".to_string(), 0));
+        entries.push(("exempt:agent@machine-0".to_string(), 100));
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(name, key)| (name.as_str(), *key))
+            .collect();
+        let what = ssh_hosts_change(&[], &hosts(&entries));
+        assert!(!rbw::pinentry::fits(&what[0]));
+        assert!(rbw::pinentry::fits(&what[1]));
+        assert!(what[1].contains(
+            "Add: exempt:agent@machine-0 (2 keys), machine-0 (2 keys), "
+        ));
+        assert_eq!(what[1].matches("(2 keys)").count(), 21);
+    }
+
     fn requester(chain: &[&str]) -> Requester {
         Requester {
             name: "rbw (pid 1)".to_string(),
@@ -2031,7 +2156,7 @@ mod test {
         assert_eq!(
             unlock_desc("rbw", &requester(&[]), None),
             "Unlock the vault 'rbw'\n\n\
-             Asked for by: rbw (pid 1), which gave no reason"
+             Asked for by: rbw (pid 1)"
         );
         assert_eq!(
             unlock_desc(

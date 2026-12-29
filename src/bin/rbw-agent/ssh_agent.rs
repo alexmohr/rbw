@@ -588,7 +588,7 @@ mod test {
             &pinentry,
             format!(
                 "#!/bin/sh\necho OK\n\
-                 while read -r line; do case $line in\n\
+                 while read -r line; do [ ${{#line}} -le 1000 ] || exit 1; case $line in\n\
                  GETPIN*) cat '{}'; echo;;\n\
                  SETDESC*) printf '%s\\n' \"$line\" >> '{}'; echo OK;;\n\
                  *) echo OK;;\nesac; done\n",
@@ -607,6 +607,7 @@ mod test {
         config.email = Some(EMAIL.to_string());
         config.pinentry = pinentry.to_str().unwrap().to_string();
         config.save().unwrap();
+        crate::test_home::assert_pinentry(&pinentry);
 
         let mut private_keys = vec![];
         let mut entries = vec![];
@@ -1242,6 +1243,18 @@ mod test {
         // without a list, every login asks
         setup.confirm_logins(&[]).await;
         assert!(setup.last_prompt().contains("Known machines: none"));
+
+        // more than pinentry could show in full
+        let many: Vec<_> = (0..40)
+            .map(|n| {
+                let key = host_key("ssh-ed25519", 100 + n);
+                format!("machine-{}={}", n / 2, host_fingerprint(&key))
+            })
+            .collect();
+        setup.confirm_logins(&many).await;
+        assert!(setup.last_prompt().contains("machine-19 (2 keys)"));
+        setup.confirm_logins(&[]).await;
+
         for data in [
             to("root", &ed25519),
             unbound_login("root", &key),

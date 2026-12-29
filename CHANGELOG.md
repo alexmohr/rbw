@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.16.1] - 2026-12-29
+
+## Changed
+
+* The prompt no longer says "which gave no reason" when it is not known what the
+  vault is unlocked for.
+* The prompt for a change of `ssh_hosts` shows only the entries that change, or
+  their names if there are too many.
+
+## Fixed
+
+* A long `ssh_hosts` could not be set, and `ssh_confirm_logins` not be turned on
+  with one, because the prompt was too long for pinentry.
+
 ## [1.16.0] - 2026-12-28
 
 ## Added

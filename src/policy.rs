@@ -27,6 +27,13 @@ impl Policy {
     // trusted or parsed is an error, so that a typo doesn't silently drop
     // the pinned server
     pub fn load() -> Result<Self> {
+        // the tests start agents with a pinentry of their own, which the
+        // policy of this computer would replace with a real dialog. release
+        // builds must not have a way around the policy
+        #[cfg(debug_assertions)]
+        if std::env::var_os("RBW_TEST_HOME").is_some() {
+            return Ok(Self::default());
+        }
         Self::load_from(std::path::Path::new(POLICY_FILE), 0)
     }
 

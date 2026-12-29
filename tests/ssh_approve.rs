@@ -281,7 +281,7 @@ fn setup(dir: &std::path::Path, lock_timeout: u64) -> Option<Setup> {
     script(
         &dir.join("pinentry"),
         &format!(
-            "#!/bin/sh\necho OK\nwhile read -r line; do case $line in\n\
+            "#!/bin/sh\necho OK\nwhile read -r line; do [ ${{#line}} -le 1000 ] || exit 1; case $line in\n\
              GETPIN*) cat '{dir}/answer'; echo;;\n\
              SETDESC*) printf '%s\\n' \"$line\" >> '{dir}/prompts'; echo OK;;\n\
              *) echo OK;;\nesac; done\n",
@@ -290,6 +290,7 @@ fn setup(dir: &std::path::Path, lock_timeout: u64) -> Option<Setup> {
     );
     let fingerprint = write_vault(dir, lock_timeout);
     let hosts = write_servers(dir, sshd);
+    test_home::assert_pinentry(&dir.join("pinentry"));
 
     let agent = std::process::Command::new(env!("CARGO_BIN_EXE_rbw-agent"))
         .arg("--no-daemonize")
