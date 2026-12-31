@@ -27,8 +27,9 @@
   input.
 * `rbw config set touch_id true` lets Touch ID unlock the agent on macOS. See
   "Touch ID" in the README.
-* `rbw config set yubikey true` lets a YubiKey unlock the agent, in builds with
-  the new `yubikey` feature. See "YubiKey" in the README.
+* `rbw config set yubikey true` lets a YubiKey unlock the agent and confirm
+  ssh signatures, in builds with the new `yubikey` feature. See "YubiKey" in the
+  README.
 * `rbw config set phone_unlock true` lets an approval in the Bitwarden app on
   another device unlock the agent. See "Unlocking with your phone" in the
   README.

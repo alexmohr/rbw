@@ -254,10 +254,11 @@ FIDO2 after 8 wrong ones in a row.
 `rbw config unset yubikey` and `rbw purge` delete the stored file. To use
 another YubiKey, unset the option and set it again.
 
-As with Touch ID, this only unlocks the agent: entries with master password
-reprompt still ask for the master password. And something running as you can
-read the stored file and ask for the PIN and a touch itself, so look at what
-the dialog says first.
+As with Touch ID, this unlocks the agent and confirms ssh signatures and logins
+(see `ssh_confirm_keys` below), but entries with master password reprompt still
+ask for the master password. And something running as you can read the stored
+file and ask for the PIN and a touch itself, so look at what the dialog says
+first.
 
 The YubiKey has to be plugged into the computer where `rbw-agent` runs. This is
 not about the two-factor login to the server, for which WebAuthn is not
@@ -484,11 +485,12 @@ signature:
 rbw config set ssh_confirm_keys "$(rbw get --field=fingerprint admin)"
 ```
 
-It asks for a fingerprint if `touch_id` is set up, and otherwise, or if you
-cancel that, for the master password. The prompt names the key, the program
-that asked and the user you log in as, but not the machine. Unlocking the agent
-for a signature also confirms that signature, except from the phone. If
-`ssh_keys` is set too, the key has to be in both.
+It asks for a fingerprint if `touch_id` is set up, then for the PIN and a touch
+of the YubiKey if `yubikey` is, and otherwise, or if you cancel those, for the
+master password. The prompt names the key, the program that asked and the user
+you log in as, but not the machine. Unlocking the agent for a signature also
+confirms that signature, except from the phone. If `ssh_keys` is set too, the
+key has to be in both.
 
 Changing either list needs the master password, and the prompt shows the new
 list. The keys have to be in the vault. The lists are not in the config file:

@@ -713,8 +713,6 @@ async fn store_touch_id(keys: &rbw::locked::Keys) {
     }
 }
 
-// None when it was not set up, is not plugged in, or the user would rather
-// type the master password
 async fn yubikey_unlock(
     file: &std::path::Path,
     desc: &str,
@@ -728,6 +726,27 @@ async fn yubikey_unlock(
         std::collections::HashMap<String, rbw::locked::Keys>,
     )>,
 > {
+    let Some(keys) = yubikey_keys(file, desc, environment, sock).await?
+    else {
+        return Ok(None);
+    };
+    let org_keys = rbw::actions::unlock_org_keys(
+        &keys,
+        protected_private_key,
+        protected_org_keys,
+    )
+    .context("the stored key doesn't fit the vault")?;
+    Ok(Some((keys, org_keys)))
+}
+
+// None when it was not set up, is not plugged in, or the user would rather
+// type the master password
+async fn yubikey_keys(
+    file: &std::path::Path,
+    desc: &str,
+    environment: &rbw::protocol::Environment,
+    sock: Option<&mut crate::sock::Sock>,
+) -> anyhow::Result<Option<rbw::locked::Keys>> {
     let Some((key, sealed)) = crate::yubikey::find(file).await? else {
         return Ok(None);
     };
@@ -743,24 +762,14 @@ async fn yubikey_unlock(
         return Ok(None);
     };
     key.check_pin(&pin).await?;
-    let Some(keys) = yubikey_touch(
+    yubikey_touch(
         desc,
         "Use Master Password",
         environment,
         sock,
         key.load(&sealed, &pin),
     )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let org_keys = rbw::actions::unlock_org_keys(
-        &keys,
-        protected_private_key,
-        protected_org_keys,
-    )
-    .context("the stored key doesn't fit the vault")?;
-    Ok(Some((keys, org_keys)))
+    .await
 }
 
 // call this only right after the master password unlocked the agent. a
@@ -1244,13 +1253,14 @@ async fn authenticate(
         state,
         environment,
         &format!("Type the master password to {}", prompt.reason),
+        None,
     )
     .await
 }
 
 // Asks for every signature, so there is nothing to remember. A plain yes or no
 // could be answered by something else running as the user.
-async fn confirm_signature(
+pub async fn confirm_signature(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
     peer: Option<crate::sock::Peer>,
@@ -1263,18 +1273,28 @@ async fn confirm_signature(
         requester.name,
         requester.started_by()
     );
-    // nobody is there to touch the sensor of a remote machine
+    let mut yubikey_err = None;
+    // nobody is there to touch the sensor or the yubikey of a remote machine
     if !crate::process::is_remote(&requester.chain) {
         match touch_id_confirm(state, &reason).await {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(e) => log::warn!("failed to confirm with touch id: {e:#}"),
         }
+        match yubikey_confirm(state, environment, &reason).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("failed to confirm with the yubikey: {e:#}");
+                yubikey_err = Some(format!("YubiKey: {e:#}"));
+            }
+        }
     }
     master_password_reprompt(
         state,
         environment,
         &format!("Type the master password to {reason}"),
+        yubikey_err,
     )
     .await
 }
@@ -1301,6 +1321,26 @@ async fn touch_id_confirm(
     Ok(true)
 }
 
+// false when it can't be used, or the user would rather type the master
+// password
+async fn yubikey_confirm(
+    state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    let Some(file) = yubikey_file().await? else {
+        return Ok(false);
+    };
+    let desc = format!("Confirm to {reason}");
+    let Some(keys) = yubikey_keys(&file, &desc, environment, None).await?
+    else {
+        return Ok(false);
+    };
+    // the user can write to the file, and could make one for another yubikey
+    check_vault_key(state, &keys).await?;
+    Ok(true)
+}
+
 async fn check_vault_key(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     keys: &rbw::locked::Keys,
@@ -1319,6 +1359,8 @@ async fn master_password_reprompt(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
     desc: &str,
+    // from what was tried before this
+    mut first_err: Option<String>,
 ) -> anyhow::Result<()> {
     let db = load_db().await?;
 
@@ -1350,7 +1392,7 @@ async fn master_password_reprompt(
             // if we have set err_msg
             Some(format!("{} (attempt {}/3)", err_msg.unwrap(), i))
         } else {
-            None
+            first_err.take()
         };
         let password = rbw::pinentry::getpin(
             &config_pinentry().await?,
@@ -1825,7 +1867,7 @@ async fn save_ssh_limits(
              smaller steps",
         )?;
     let _prompt = PROMPT.lock().await;
-    master_password_reprompt(state, environment, &desc).await?;
+    master_password_reprompt(state, environment, &desc, None).await?;
 
     let index_file = gate_index_file().await?;
     // read again: another change may have been made while asking

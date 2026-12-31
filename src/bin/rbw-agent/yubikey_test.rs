@@ -172,3 +172,74 @@ fn stored_file_is_private_and_for_one_vault_key() {
         },
     );
 }
+
+async fn confirm(state: &State) -> bool {
+    crate::actions::confirm_signature(
+        state,
+        &rbw::protocol::Environment::default(),
+        None,
+        "log in to \"a\"",
+    )
+    .await
+    .is_ok()
+}
+
+#[test]
+fn confirms_every_signature() {
+    run("confirms_every_signature", |dir| async move {
+        set_up(&dir).await;
+        let state = vault(&dir, NO_PASSWORD);
+        assert!(unlock(&state).await);
+        for touches in [2, 3] {
+            assert!(confirm(&state).await);
+            assert_eq!(fake::get().touches, touches);
+        }
+        let shown = crate::test_vault::shown(&dir);
+        assert!(shown.contains("Confirm to log in to \"a\""), "{shown}");
+        assert!(!shown.contains("SETPROMPT Master Password"), "{shown}");
+
+        fake::get().plugged_in = false;
+        assert!(!confirm(&state).await);
+    });
+}
+
+#[test]
+fn password_confirms_after_a_wrong_pin() {
+    run("password_confirms_after_a_wrong_pin", |dir| async move {
+        set_up(&dir).await;
+        let state = vault(&dir, NO_PASSWORD);
+        assert!(unlock(&state).await);
+        fake::get().pins.clear();
+        // only for its pinentry
+        vault(&dir, WRONG_PIN);
+        assert!(confirm(&state).await);
+        assert_eq!(fake::get().pins, ["000000"]);
+        let shown = crate::test_vault::shown(&dir);
+        assert!(
+            shown.contains("SETERROR YubiKey: wrong PIN, 7 tries left"),
+            "{shown}"
+        );
+    });
+}
+
+#[test]
+fn file_with_another_vault_key_confirms_nothing() {
+    run(
+        "file_with_another_vault_key_confirms_nothing",
+        |dir| async move {
+            set_up(&dir).await;
+            let state = vault(&dir, NO_PASSWORD);
+            assert!(unlock(&state).await);
+
+            let mut pin = rbw::locked::Vec::new();
+            pin.extend(fake::PIN.bytes());
+            let pin = rbw::locked::Password::new(pin);
+            let key = crate::yubikey::find_new().await.unwrap().unwrap();
+            let credential = key.create(&pin).await.unwrap();
+            key.store(&file(), credential, &pin, &keys(2))
+                .await
+                .unwrap();
+            assert!(!confirm(&state).await);
+        },
+    );
+}
