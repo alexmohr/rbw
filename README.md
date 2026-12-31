@@ -245,6 +245,17 @@ agent asks for the PIN and for two touches. It encrypts the vault key with a
 secret that only this YubiKey can calculate, and stores the result next to the
 local copy of the vault. Neither the master password nor the PIN is stored.
 
+With `touch_id` turned on too, a fingerprint unlocks the agent before it gets to
+the master password, and the YubiKey is not set up. Do it once by hand, with the
+YubiKey plugged in:
+
+    rbw lock
+    rbw unlock
+
+Cancel the Touch ID dialog and type the master password; the PIN and the two
+touches follow. If the YubiKey is not plugged in, `rbw unlock` says so and still
+unlocks the agent. Plug it in and do the same again.
+
 From then on, the agent asks for the PIN through `pinentry`, and then for a
 touch. If you cancel, if the YubiKey is not plugged in or if anything goes
 wrong, it asks for the master password, so you don't need a second YubiKey as
@@ -264,7 +275,10 @@ The YubiKey has to be plugged into the computer where `rbw-agent` runs. This is
 not about the two-factor login to the server, for which WebAuthn is not
 supported.
 
-With `touch_id` turned on too, the agent asks for a fingerprint first.
+Once Touch ID and the YubiKey are both set up, the agent asks for a fingerprint
+first. It asks for the PIN and a touch of the YubiKey if you cancel that dialog
+or if Touch ID can't be used, for example with the lid closed, and for the
+master password last. The same goes for confirming ssh signatures and logins.
 
 ### Unlocking with your phone
 
