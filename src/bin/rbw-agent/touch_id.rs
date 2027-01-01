@@ -120,6 +120,10 @@ mod enclave {
     // for swift
     const TOKEN_OID: &str = "toid";
 
+    // LAErrorDomain and LAErrorUserCancel
+    const LA_ERROR_DOMAIN: &str = "com.apple.LocalAuthentication";
+    const LA_ERROR_USER_CANCEL: core_foundation::base::CFIndex = -2;
+
     pub fn seal(plaintext: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
         seal_with(
             plaintext,
@@ -177,8 +181,9 @@ mod enclave {
             context.setLocalizedReason(
                 &objc2_foundation::NSString::from_str(reason),
             );
+            // without the button for a password: macos reports it as a cancel
             context.setLocalizedFallbackTitle(Some(
-                &objc2_foundation::NSString::from_str("Use Master Password"),
+                &objc2_foundation::NSString::from_str(""),
             ));
             context
         };
@@ -240,8 +245,15 @@ mod enclave {
             }
             SecKey::wrap_under_create_rule(key)
         };
-        key.decrypt_data(ALGORITHM, data)
-            .map_err(|e| anyhow::anyhow!("{e}"))
+        key.decrypt_data(ALGORITHM, data).map_err(|e| {
+            let domain = e.domain().to_string();
+            let code = e.code();
+            if domain == LA_ERROR_DOMAIN && code == LA_ERROR_USER_CANCEL {
+                rbw::error::Error::RequestCancelled.into()
+            } else {
+                anyhow::anyhow!("{e} ({domain} {code})")
+            }
+        })
     }
 
     #[cfg(test)]
@@ -276,6 +288,20 @@ mod enclave {
         fn does_not_unseal_without_a_fingerprint() {
             let (key, data) = seal(&[7; 64]).unwrap();
             assert!(unseal_silently(&key, &data).is_err());
+        }
+
+        #[test]
+        #[ignore = "needs someone to click Cancel"]
+        fn cancel_button_cancels() {
+            let (key, data) = seal(&[7; 64]).unwrap();
+            let err = unseal(&key, &data, "test: click Cancel").unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref(),
+                    Some(rbw::error::Error::RequestCancelled)
+                ),
+                "{err:#}"
+            );
         }
     }
 }
