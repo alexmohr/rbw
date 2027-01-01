@@ -94,8 +94,8 @@ into a directory that only root can write to, and check the copy, so that it
 can't be swapped after the check:
 
 ```sh
-tag=1.16.0  # the release you want
-name=rbw-1.16.0-aarch64-apple-darwin  # the archive, without .tar.gz
+tag=v1.17.0  # the release you want
+name=rbw-${tag#v}-aarch64-apple-darwin  # the archive, without .tar.gz
 gh release download "$tag" -R alexmohr/rbw -p "$name.tar.gz"
 dir=$(sudo mktemp -d /tmp/rbw.XXXXXX)
 sudo cp "$name.tar.gz" "$dir/"
