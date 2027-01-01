@@ -1345,6 +1345,16 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
             }
             config.touch_id = touch_id;
         }
+        "yubikey" => {
+            let yubikey =
+                value.parse().context("failed to parse value for yubikey")?;
+            if yubikey && !cfg!(feature = "yubikey") {
+                return Err(anyhow::anyhow!(
+                    "rbw was built without the yubikey feature"
+                ));
+            }
+            config.yubikey = yubikey;
+        }
         "phone_unlock" => {
             config.phone_unlock = value
                 .parse()
@@ -1361,7 +1371,10 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
     // agent not running case gracefully.
     stop_agent()?;
     if key == "touch_id" && !config.touch_id {
-        remove_touch_id()?;
+        remove_vault_key(rbw::dirs::touch_id_file)?;
+    }
+    if key == "yubikey" && !config.yubikey {
+        remove_vault_key(rbw::dirs::yubikey_file)?;
     }
 
     Ok(())
@@ -1410,6 +1423,7 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
         }
         "pinentry" => config.pinentry = rbw::config::default_pinentry(),
         "touch_id" => config.touch_id = false,
+        "yubikey" => config.yubikey = false,
         "phone_unlock" => config.phone_unlock = false,
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
@@ -1422,7 +1436,10 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
     // agent not running case gracefully.
     stop_agent()?;
     if key == "touch_id" && !config.touch_id {
-        remove_touch_id()?;
+        remove_vault_key(rbw::dirs::touch_id_file)?;
+    }
+    if key == "yubikey" && !config.yubikey {
+        remove_vault_key(rbw::dirs::yubikey_file)?;
     }
 
     Ok(())
@@ -2474,7 +2491,8 @@ pub fn lock() -> anyhow::Result<()> {
 pub fn purge() -> anyhow::Result<()> {
     stop_agent()?;
 
-    remove_touch_id()?;
+    remove_vault_key(rbw::dirs::touch_id_file)?;
+    remove_vault_key(rbw::dirs::yubikey_file)?;
     remove_db()?;
 
     Ok(())
@@ -3231,13 +3249,15 @@ fn save_db(db: &rbw::db::Db) -> anyhow::Result<()> {
     )
 }
 
-// the file is only of use while touch_id is on, and it holds the vault key
-fn remove_touch_id() -> anyhow::Result<()> {
+// the file is only of use while its setting is on, and it holds the vault key
+fn remove_vault_key(
+    file: fn(&str, &str) -> std::path::PathBuf,
+) -> anyhow::Result<()> {
     let config = rbw::config::Config::load()?;
     let Some(email) = &config.email else {
         return Ok(());
     };
-    let file = rbw::dirs::touch_id_file(&config.server_name(), email);
+    let file = file(&config.server_name(), email);
     match std::fs::remove_file(&file) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e)
             .with_context(|| format!("failed to remove {}", file.display())),
