@@ -213,11 +213,12 @@ encrypts the vault key to a new key in the Secure Enclave, which only works
 after a fingerprint match, and stores the result next to the local copy of the
 vault. The master password itself is not stored.
 
-If you cancel the Touch ID dialog, or it can't be used (for example because
-the lid is closed), the agent asks for the master password through `pinentry`.
-Adding or removing a fingerprint makes the stored key unusable; the next unlock
-with the master password replaces it. `rbw config unset touch_id` and `rbw
-purge` delete it.
+If you cancel the Touch ID dialog, the agent refuses the request and asks for
+nothing else. If Touch ID can't be used, for example because the lid is closed
+or after too many wrong fingers, it asks for the master password through
+`pinentry`. Adding or removing a fingerprint makes the stored key unusable; the
+next unlock with the master password replaces it. `rbw config unset touch_id`
+and `rbw purge` delete it.
 
 A fingerprint only unlocks the agent. Entries with master password reprompt
 still ask for the master password, also right after unlocking with Touch ID.
@@ -246,22 +247,22 @@ agent asks for the PIN and for two touches. It encrypts the vault key with a
 secret that only this YubiKey can calculate, and stores the result next to the
 local copy of the vault. Neither the master password nor the PIN is stored.
 
-With `touch_id` turned on too, a fingerprint unlocks the agent before it gets to
-the master password, and the YubiKey is not set up. Do it once by hand, with the
-YubiKey plugged in:
+With `touch_id` turned on too, the agent skips Touch ID for unlocking while the
+YubiKey is plugged in and not set up yet, so that you get to type the master
+password. To set it up right away, plug it in and run:
 
     rbw lock
     rbw unlock
 
-Cancel the Touch ID dialog and type the master password; the PIN and the two
-touches follow. If the YubiKey is not plugged in, `rbw unlock` says so and still
-unlocks the agent. Plug it in and do the same again.
+If the YubiKey is not plugged in when you type the master password, `rbw unlock`
+says so and still unlocks the agent. Plug it in and do the same again.
 
 From then on, the agent asks for the PIN through `pinentry`, and then for a
-touch. If you cancel, if the YubiKey is not plugged in or if anything goes
-wrong, it asks for the master password, so you don't need a second YubiKey as
-a backup. It never tries a PIN twice, but keep in mind that the YubiKey blocks
-FIDO2 after 8 wrong ones in a row.
+touch. If you cancel either, it refuses the request and asks for nothing else.
+If the YubiKey is not plugged in or if anything goes wrong, it asks for the
+master password, so you don't need a second YubiKey as a backup. It never tries
+a PIN twice, but keep in mind that the YubiKey blocks FIDO2 after 8 wrong ones
+in a row.
 
 `rbw config unset yubikey` and `rbw purge` delete the stored file. To use
 another YubiKey, unset the option and set it again.
@@ -277,9 +278,12 @@ not about the two-factor login to the server, for which WebAuthn is not
 supported.
 
 Once Touch ID and the YubiKey are both set up, the agent asks for a fingerprint
-first. It asks for the PIN and a touch of the YubiKey if you cancel that dialog
-or if Touch ID can't be used, for example with the lid closed, and for the
-master password last. The same goes for confirming ssh signatures and logins.
+first. It asks for the PIN and a touch of the YubiKey if Touch ID can't be used,
+for example with the lid closed, and for the master password if the YubiKey
+can't be used either. The same goes for confirming ssh signatures and logins. If
+you turn on `touch_id` after the YubiKey is set up, or change your fingerprints,
+unplug the YubiKey for the next unlock: only the master password sets up Touch
+ID.
 
 ### Unlocking with your phone
 
@@ -303,9 +307,9 @@ something that needs your vault, deny the request. Requests that you don't
 answer expire after 15 minutes.
 
 With `touch_id` or `yubikey` turned on too, the agent asks for those first, and
-asks the phone once you cancel that dialog or it can't be used. In an ssh
-session it skips both. It can't tell that you are away inside of `tmux` or
-`screen`: their dialogs come first there.
+asks the phone only if they can't be used. If you cancel their dialogs, it
+refuses the request. In an ssh session it skips both. It can't tell that you are
+away inside of `tmux` or `screen`: their dialogs come first there.
 
 Like a fingerprint, an approval only unlocks the agent: entries with master
 password reprompt still ask for the master password.
@@ -500,12 +504,12 @@ signature:
 rbw config set ssh_confirm_keys "$(rbw get --field=fingerprint admin)"
 ```
 
-It asks for a fingerprint if `touch_id` is set up, then for the PIN and a touch
-of the YubiKey if `yubikey` is, and otherwise, or if you cancel those, for the
-master password. The prompt names the key, the program that asked and the user
-you log in as, but not the machine. Unlocking the agent for a signature also
-confirms that signature, except from the phone. If `ssh_keys` is set too, the
-key has to be in both.
+It asks for a fingerprint if `touch_id` is set up. If that can't be used, it
+asks for the PIN and a touch of the YubiKey if `yubikey` is set up, and
+otherwise for the master password. If you cancel, it refuses to sign. The prompt
+names the key, the program that asked and the user you log in as, but not the
+machine. Unlocking the agent for a signature also confirms that signature,
+except from the phone. If `ssh_keys` is set too, the key has to be in both.
 
 Changing either list needs the master password, and the prompt shows the new
 list. The keys have to be in the vault. The lists are not in the config file:
