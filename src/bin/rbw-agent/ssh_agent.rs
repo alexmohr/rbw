@@ -1523,6 +1523,12 @@ mod test {
         let keys = ["ed25519", "rsa", "ecdsa"].map(|kind| {
             let key = dir.join(format!("host_{kind}"));
             run(std::process::Command::new("ssh-keygen")
+                // the default size depends on the version of openssh
+                .args(if kind == "ecdsa" {
+                    &["-b", "256"][..]
+                } else {
+                    &[]
+                })
                 .args(["-q", "-t", kind, "-N", "", "-f"])
                 .arg(&key));
             key
