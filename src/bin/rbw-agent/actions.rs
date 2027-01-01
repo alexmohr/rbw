@@ -456,12 +456,20 @@ pub async fn unlock_state(
             rbw::config::Config::load_async().await?.phone_unlock;
         // nobody is there to touch the sensor or the yubikey, and the dialog
         // would keep the phone from being asked
-        let (touch_id_file, yubikey_file) =
+        let (mut touch_id_file, yubikey_file) =
             if phone_unlock && crate::process::is_remote(&requester.chain) {
                 (None, None)
             } else {
                 (touch_id_file().await?, yubikey_file().await?)
             };
+
+        // only the master password sets it up, and a fingerprint would always
+        // come first
+        if let Some(file) = &yubikey_file {
+            if touch_id_file.is_some() && yubikey_needs_setup(file).await {
+                touch_id_file = None;
+            }
+        }
 
         // one request on the phone at a time, too
         let _prompt = if phone_unlock
@@ -494,9 +502,12 @@ pub async fn unlock_state(
                     return Ok(true);
                 }
                 Ok(None) => {}
-                // cancelled, changed fingerprints, closed lid, a new vault
-                // key: the master password works for all of them
-                Err(e) => log::warn!("failed to unlock with touch id: {e:#}"),
+                // changed fingerprints, closed lid, a new vault key: the
+                // master password works for all of them
+                Err(e) => {
+                    let e = unless_cancelled(e)?;
+                    log::warn!("failed to unlock with touch id: {e:#}");
+                }
             }
         }
 
@@ -521,6 +532,7 @@ pub async fn unlock_state(
                 // never tried again with the same dialog: the yubikey locks
                 // itself after a few wrong PINs
                 Err(e) => {
+                    let e = unless_cancelled(e)?;
                     log::warn!("failed to unlock with the yubikey: {e:#}");
                     yubikey_err = Some(format!("YubiKey: {e:#}"));
                 }
@@ -711,6 +723,15 @@ async fn touch_id_unlock(
     Ok(Some((keys, org_keys)))
 }
 
+// whoever cancels doesn't want this to happen at all, so nothing else is asked
+fn unless_cancelled(e: anyhow::Error) -> anyhow::Result<anyhow::Error> {
+    if matches!(e.downcast_ref(), Some(rbw::error::Error::RequestCancelled)) {
+        Err(e)
+    } else {
+        Ok(e)
+    }
+}
+
 // macos puts '"rbw-agent" is trying to' in front
 fn touch_id_reason(desc: &str) -> String {
     let mut reason = desc.to_string();
@@ -765,8 +786,7 @@ async fn yubikey_unlock(
     Ok(Some((keys, org_keys)))
 }
 
-// None when it was not set up, is not plugged in, or the user would rather
-// type the master password
+// None when it was not set up or is not plugged in
 async fn yubikey_keys(
     file: &std::path::Path,
     desc: &str,
@@ -776,26 +796,22 @@ async fn yubikey_keys(
     let Some((key, sealed)) = crate::yubikey::find(file).await? else {
         return Ok(None);
     };
-    let Some(pin) = yubikey_pin(
-        &format!(
-            "{desc}\n\nType the PIN of your YubiKey, or cancel to use the \
-             master password"
-        ),
+    let pin = yubikey_pin(
+        &format!("{desc}\n\nType the PIN of your YubiKey"),
         environment,
     )
     .await?
-    else {
-        return Ok(None);
-    };
+    .ok_or(rbw::error::Error::RequestCancelled)?;
     key.check_pin(&pin).await?;
-    yubikey_touch(
-        desc,
-        "Use Master Password",
-        environment,
-        sock,
-        key.load(&sealed, &pin),
-    )
-    .await
+    let keys =
+        yubikey_touch(desc, environment, sock, key.load(&sealed, &pin))
+            .await?
+            .ok_or(rbw::error::Error::RequestCancelled)?;
+    Ok(Some(keys))
+}
+
+pub async fn yubikey_needs_setup(file: &std::path::Path) -> bool {
+    !file.exists() && matches!(crate::yubikey::find_new().await, Ok(Some(_)))
 }
 
 // call this only right after the master password unlocked the agent. a
@@ -849,7 +865,6 @@ async fn store_yubikey(
     key.check_pin(&pin).await?;
     let credential = yubikey_touch(
         &desc,
-        "Cancel",
         environment,
         sock.as_deref_mut(),
         key.create(&pin),
@@ -858,7 +873,6 @@ async fn store_yubikey(
     .context("cancelled")?;
     yubikey_touch(
         &format!("{desc}\n\nOnce more"),
-        "Cancel",
         environment,
         sock,
         key.store(&file, credential, &pin, keys),
@@ -891,7 +905,6 @@ async fn yubikey_pin(
 // the key only blinks, so this says what it waits for. None when cancelled
 async fn yubikey_touch<T>(
     desc: &str,
-    button: &str,
     environment: &rbw::protocol::Environment,
     sock: Option<&mut crate::sock::Sock>,
     touched: impl std::future::Future<Output = anyhow::Result<T>> + Send,
@@ -900,7 +913,7 @@ async fn yubikey_touch<T>(
     rbw::pinentry::message_until(
         &config_pinentry().await?,
         &format!("{desc}\n\nTouch your YubiKey, which is blinking"),
-        button,
+        "Cancel",
         environment,
         touched,
     )
@@ -1318,12 +1331,16 @@ pub async fn confirm_signature(
         match touch_id_confirm(state, &reason).await {
             Ok(true) => return Ok(()),
             Ok(false) => {}
-            Err(e) => log::warn!("failed to confirm with touch id: {e:#}"),
+            Err(e) => {
+                let e = unless_cancelled(e)?;
+                log::warn!("failed to confirm with touch id: {e:#}");
+            }
         }
         match yubikey_confirm(state, environment, &reason).await {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(e) => {
+                let e = unless_cancelled(e)?;
                 log::warn!("failed to confirm with the yubikey: {e:#}");
                 yubikey_err = Some(format!("YubiKey: {e:#}"));
             }
@@ -1360,8 +1377,7 @@ async fn touch_id_confirm(
     Ok(true)
 }
 
-// false when it can't be used, or the user would rather type the master
-// password
+// false when it can't be used
 async fn yubikey_confirm(
     state: &std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
@@ -2495,6 +2511,13 @@ mod test {
                 format!("\nStarted by: {expected}")
             );
         }
+    }
+
+    #[test]
+    fn only_cancelling_ends_the_request() {
+        assert!(unless_cancelled(rbw::error::Error::RequestCancelled.into())
+            .is_err());
+        assert!(unless_cancelled(anyhow::anyhow!("closed lid")).is_ok());
     }
 
     #[test]

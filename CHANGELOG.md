@@ -21,6 +21,12 @@
 * On FreeBSD, the agent can tell which process asks, which `rbw ssh-approve` and
   the prompts need. Where it cannot, the prompts no longer name the ssh agent.
 
+## Changed
+
+* Cancelling the Touch ID dialog refuses the request, instead of asking for the
+  master password, and the dialog has no button for the master password any more.
+  The agent still asks for it when Touch ID can't be used.
+
 ## [1.16.1] - 2026-12-29
 
 ## Changed

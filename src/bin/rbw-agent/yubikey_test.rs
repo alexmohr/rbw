@@ -101,13 +101,42 @@ fn wrong_pin_is_not_retried() {
 }
 
 #[test]
-fn password_works_when_the_pin_is_cancelled() {
+fn cancelled_pin_unlocks_nothing() {
+    run("cancelled_pin_unlocks_nothing", |dir| async move {
+        set_up(&dir).await;
+        assert!(!unlock(&vault(&dir, CANCEL_PIN)).await);
+        assert_eq!(fake::get().pins, [""; 0]);
+        let shown = crate::test_vault::shown(&dir);
+        assert!(!shown.contains("SETPROMPT Master Password"), "{shown}");
+    });
+}
+
+#[test]
+fn cancelled_pin_confirms_nothing() {
+    run("cancelled_pin_confirms_nothing", |dir| async move {
+        set_up(&dir).await;
+        let state = vault(&dir, NO_PASSWORD);
+        assert!(unlock(&state).await);
+        // only for its pinentry
+        vault(&dir, CANCEL_PIN);
+        assert!(!confirm(&state).await);
+        let shown = crate::test_vault::shown(&dir);
+        assert!(!shown.contains("SETPROMPT Master Password"), "{shown}");
+    });
+}
+
+#[test]
+fn needs_setup_only_while_plugged_in_and_not_stored() {
     run(
-        "password_works_when_the_pin_is_cancelled",
+        "needs_setup_only_while_plugged_in_and_not_stored",
         |dir| async move {
+            use crate::actions::yubikey_needs_setup;
+
+            assert!(!yubikey_needs_setup(&file()).await);
+            fake::get().plugged_in = true;
+            assert!(yubikey_needs_setup(&file()).await);
             set_up(&dir).await;
-            assert!(unlock(&vault(&dir, CANCEL_PIN)).await);
-            assert_eq!(fake::get().pins, [""; 0]);
+            assert!(!yubikey_needs_setup(&file()).await);
         },
     );
 }

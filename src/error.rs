@@ -201,6 +201,9 @@ pub enum Error {
     #[error("pinentry cancelled")]
     PinentryCancelled,
 
+    #[error("cancelled by the user")]
+    RequestCancelled,
+
     #[error("pinentry error: {error}")]
     PinentryErrorMessage { error: String },
 
