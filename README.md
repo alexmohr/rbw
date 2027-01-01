@@ -237,8 +237,9 @@ and a build with the `yubikey` feature, which is off by default:
 
 The feature needs Rust 1.89 and, on Linux, `pkg-config` and the headers of
 `libudev` (`libudev-dev` on Debian). It can't be built for musl, so the static
-binaries don't have it. On Linux, your user also needs access to the key, which
-the udev rules of current distributions give to whoever is logged in locally.
+binaries don't have it, but the macOS release archive of this fork does. On
+Linux, your user also needs access to the key, which the udev rules of current
+distributions give to whoever is logged in locally.
 
 The next time you type the master password with the YubiKey plugged in, the
 agent asks for the PIN and for two touches. It encrypts the vault key with a
