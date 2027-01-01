@@ -1707,6 +1707,20 @@ pub async fn get_ssh_public_keys(
     Ok(keys.into_iter().map(|key| key.public).collect())
 }
 
+// None for a key that cannot be read, for example of a type that is newer than
+// this version. one such entry must not take the other keys away
+fn vault_public_key(
+    entry_id: &str,
+    public_key: &str,
+) -> Option<ssh_agent_lib::ssh_key::PublicKey> {
+    public_key
+        .parse()
+        .inspect_err(|e| {
+            log::warn!("skipping the ssh key entry {entry_id}: {e}");
+        })
+        .ok()
+}
+
 struct VaultSshKey {
     name: String,
     fingerprint: String,
@@ -1743,8 +1757,9 @@ async fn vault_ssh_keys(
                 .await?,
             );
         }
-        let public =
-            plaintexts[1].parse::<ssh_agent_lib::ssh_key::PublicKey>()?;
+        let Some(public) = vault_public_key(&entry.id, &plaintexts[1]) else {
+            continue;
+        };
         keys.push(VaultSshKey {
             name: plaintexts.swap_remove(0),
             fingerprint: ssh_fingerprint(&public),
@@ -2267,14 +2282,13 @@ pub async fn find_ssh_private_key(
                 crate::gate::Use::Release,
             )
             .await?;
-            let public_key_bytes =
-                ssh_agent_lib::ssh_key::PublicKey::from_openssh(
-                    &public_key_plaintext,
-                )
-                .map_err(anyhow::Error::new)?
-                .to_bytes();
+            let Some(public_key) =
+                vault_public_key(&entry.id, &public_key_plaintext)
+            else {
+                continue;
+            };
 
-            if public_key_bytes == request_bytes {
+            if public_key.to_bytes() == request_bytes {
                 let private_key_enc =
                     private_key.as_ref().ok_or_else(|| {
                         anyhow::anyhow!("Matching entry has no private key")

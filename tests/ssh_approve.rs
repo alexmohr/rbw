@@ -108,6 +108,12 @@ fn script(file: &std::path::Path, content: &str) {
 
 fn keygen(file: &std::path::Path, kind: &str) -> String {
     ok(&std::process::Command::new("ssh-keygen")
+        // the default size depends on the version of openssh
+        .args(if kind == "ecdsa" {
+            &["-b", "256"][..]
+        } else {
+            &[]
+        })
         .args(["-q", "-t", kind, "-N", "", "-f"])
         .arg(file)
         .output()

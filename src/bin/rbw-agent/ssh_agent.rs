@@ -820,6 +820,54 @@ mod test {
     }
 
     #[test]
+    fn a_key_it_cannot_read_does_not_hide_the_others() {
+        crate::test_home::run(
+            "ssh_agent::test::a_key_it_cannot_read_does_not_hide_the_others",
+            skip_unreadable,
+        );
+    }
+
+    #[tokio::main]
+    async fn skip_unreadable(dir: &std::path::Path) {
+        use ssh_agent_lib::agent::Session as _;
+
+        let setup = setup(dir, &["future", "ours"]);
+        let ours = public_key(&dir.join("ours.pub"));
+        let server = rbw::config::Config::load().unwrap().server_name();
+        let mut session = super::SshSession {
+            state: setup.state.clone(),
+            peer: None,
+            bindings: super::Bindings::default(),
+        };
+
+        let kind = "ssh-from-the-future";
+        let future = rbw::base64::encode(host_key(kind, 7));
+        for text in [format!("{kind} {future}"), String::new()] {
+            let mut db = rbw::db::Db::load(&server, EMAIL).unwrap();
+            let rbw::db::EntryData::SshKey { public_key, .. } =
+                &mut db.entries[0].data
+            else {
+                unreachable!()
+            };
+            *public_key = Some(encrypted(&text));
+            db.save(&server, EMAIL).unwrap();
+            setup.state.lock().await.gate.saw(&db.entries);
+
+            let listed = session.request_identities().await.unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(&listed[0].pubkey, ours.key_data());
+            session
+                .sign(ssh_agent_lib::proto::SignRequest {
+                    pubkey: ours.key_data().clone(),
+                    data: b"hello".to_vec(),
+                    flags: 0,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn only_the_master_password_changes_the_lists() {
         crate::test_home::run(
             "ssh_agent::test::only_the_master_password_changes_the_lists",
@@ -1523,6 +1571,12 @@ mod test {
         let keys = ["ed25519", "rsa", "ecdsa"].map(|kind| {
             let key = dir.join(format!("host_{kind}"));
             run(std::process::Command::new("ssh-keygen")
+                // the default size depends on the version of openssh
+                .args(if kind == "ecdsa" {
+                    &["-b", "256"][..]
+                } else {
+                    &[]
+                })
                 .args(["-q", "-t", kind, "-N", "", "-f"])
                 .arg(&key));
             key

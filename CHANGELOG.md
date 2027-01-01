@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+## Fixed
+
+* One ssh key entry that the agent cannot read, such as one of a newer type, no
+  longer takes all other ssh keys away. It is skipped and logged.
+
 ## [1.16.1] - 2026-12-29
 
 ## Changed
