@@ -34,7 +34,7 @@ check() {
 }
 
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$target"
-cargo build --release --locked --target "$target"
+cargo build --release --locked --features yubikey --target "$target"
 
 for bin in rbw rbw-agent; do
     path=target/$target/release/$bin
