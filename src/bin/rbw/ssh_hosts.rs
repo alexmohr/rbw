@@ -101,6 +101,37 @@ fn compare(known: &str, (kind, key): (&str, &str)) -> Known {
     }
 }
 
+// Some versions of ssh print these paths the way they are in the config. A
+// path that is not found because of that must not look like a machine that
+// is not in known_hosts: a changed host key would then pass as a new one.
+fn known_hosts_file(
+    file: &str,
+    home: Option<&std::path::Path>,
+) -> anyhow::Result<std::path::PathBuf> {
+    let unreadable = || {
+        anyhow::anyhow!(
+            "can't tell which file ssh means by {file}, to compare the \
+             host keys with it. Pass the fingerprints with --key instead"
+        )
+    };
+    let path = if file == "~" {
+        home.ok_or_else(unreadable)?.to_path_buf()
+    } else if let Some(rest) = file.strip_prefix("~/") {
+        home.ok_or_else(unreadable)?.join(rest)
+    } else {
+        std::path::PathBuf::from(file)
+    };
+    // ~user, or a token such as %d that ssh did not fill in. a real file of
+    // such a name is what ssh meant
+    if (file.starts_with('~') && path.as_os_str() == file
+        || file.contains('%'))
+        && !path.exists()
+    {
+        return Err(unreadable());
+    }
+    Ok(path)
+}
+
 /// Asks the machine that `ssh` connects to with this argument for its keys.
 pub fn scan(
     machine: &str,
@@ -126,15 +157,20 @@ pub fn scan(
         &target.hostname,
     ]))?;
     let known_as = target.known_as();
-    let known: String = target
+    let known_hosts = target
         .known_hosts
         .iter()
-        .filter(|file| std::path::Path::new(file).exists())
+        .map(|file| known_hosts_file(file, std::env::home_dir().as_deref()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let known: String = known_hosts
+        .iter()
+        .filter(|file| file.exists())
         // this fails if there is no entry
         .filter_map(|file| {
             output(
                 std::process::Command::new("ssh-keygen")
-                    .args(["-F", &known_as, "-f", file]),
+                    .args(["-F", &known_as, "-f"])
+                    .arg(file),
             )
             .ok()
         })
@@ -230,6 +266,21 @@ mod test {
         add(&mut list, hosts(&["root@server=A"]));
         assert!(remove(&mut list, None, "server"));
         assert_eq!(list, hosts(&["lab=B"]));
+    }
+
+    #[test]
+    fn finds_known_hosts_files_that_ssh_did_not_expand() {
+        let home = std::path::Path::new("/home/me");
+        let file = |file| known_hosts_file(file, Some(home)).unwrap();
+        assert_eq!(file("~/.ssh/known_hosts"), home.join(".ssh/known_hosts"));
+        assert_eq!(
+            file("/etc/ssh/ssh_known_hosts"),
+            std::path::Path::new("/etc/ssh/ssh_known_hosts")
+        );
+        assert!(known_hosts_file("~/.ssh/known_hosts", None).is_err());
+        assert!(known_hosts_file("~other/known_hosts", Some(home)).is_err());
+        assert!(known_hosts_file("%d/.ssh/known_hosts", Some(home)).is_err());
+        assert!(known_hosts_file("~/.ssh/%h", Some(home)).is_err());
     }
 
     #[test]

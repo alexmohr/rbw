@@ -41,6 +41,8 @@ pub fn is_remote(chain: &[String]) -> bool {
 }
 
 pub use sys::parent;
+#[cfg(not(target_os = "macos"))]
+pub use sys::start;
 #[cfg(target_os = "macos")]
 pub use sys::version;
 
@@ -210,10 +212,119 @@ mod sys {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+// there is no /proc to read on FreeBSD
+#[cfg(target_os = "freebsd")]
 mod sys {
     use super::{OsString, PathBuf};
     use std::os::unix::ffi::OsStringExt as _;
+
+    // None also when the buffer is too small for what the kernel has
+    fn sysctl(what: libc::c_int, pid: u32, buf: &mut [u8]) -> Option<usize> {
+        let mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            what,
+            libc::c_int::try_from(pid).ok()?,
+        ];
+        let mut len = buf.len();
+        // safety: writes at most len bytes to buf
+        let ret = unsafe {
+            libc::sysctl(
+                mib.as_ptr(),
+                libc::c_uint::try_from(mib.len()).ok()?,
+                buf.as_mut_ptr().cast(),
+                &raw mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        (ret == 0 && len <= buf.len()).then_some(len)
+    }
+
+    fn info(pid: u32) -> Option<libc::kinfo_proc> {
+        let mut info = std::mem::MaybeUninit::<libc::kinfo_proc>::zeroed();
+        let size = size_of::<libc::kinfo_proc>();
+        // safety: info is valid for size bytes, and all bit patterns that
+        // the kernel writes are valid
+        let info = unsafe {
+            let buf = std::slice::from_raw_parts_mut(
+                info.as_mut_ptr().cast(),
+                size,
+            );
+            if sysctl(libc::KERN_PROC_PID, pid, buf) != Some(size) {
+                return None;
+            }
+            info.assume_init()
+        };
+        (u32::try_from(info.ki_pid) == Ok(pid)).then_some(info)
+    }
+
+    pub fn parent(pid: u32) -> Option<u32> {
+        u32::try_from(info(pid)?.ki_ppid).ok()
+    }
+
+    // when the process started: two processes with the same pid differ here
+    pub fn start(pid: u32) -> Option<u64> {
+        let start = info(pid)?.ki_start;
+        u64::try_from(start.tv_sec)
+            .ok()?
+            .checked_mul(1_000_000)?
+            .checked_add(u64::try_from(start.tv_usec).ok()?)
+    }
+
+    pub fn comm(pid: u32) -> Option<String> {
+        let info = info(pid)?;
+        let comm: Vec<u8> = info
+            .ki_comm
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| c.to_ne_bytes()[0])
+            .collect();
+        Some(String::from_utf8_lossy(&comm).to_string())
+            .filter(|comm| !comm.is_empty())
+    }
+
+    pub fn exe(pid: u32) -> Option<PathBuf> {
+        let mut buf = vec![0; usize::try_from(libc::PATH_MAX).ok()?];
+        let len = sysctl(libc::KERN_PROC_PATHNAME, pid, &mut buf)?;
+        buf.truncate(len);
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        (!buf.is_empty()).then(|| PathBuf::from(OsString::from_vec(buf)))
+    }
+
+    pub fn args(pid: u32) -> Vec<OsString> {
+        // only the names of a program and its script are used, so arguments
+        // beyond this don't matter
+        let mut buf = vec![0; 64 * 1024];
+        let Some(len) = sysctl(libc::KERN_PROC_ARGS, pid, &mut buf) else {
+            return vec![];
+        };
+        buf.truncate(len);
+        if buf.last() == Some(&0) {
+            buf.pop();
+        }
+        buf.split(|c| *c == 0)
+            .map(|arg| OsString::from_vec(arg.to_vec()))
+            .collect()
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+mod sys {
+    use super::{OsString, PathBuf};
+    use std::os::unix::ffi::OsStringExt as _;
+
+    // when the process started: two processes with the same pid differ here
+    pub fn start(pid: u32) -> Option<u64> {
+        // field 22, counted from the end because the command name in field
+        // 2 can contain anything
+        let stat =
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_name = stat.rsplit_once(')')?.1;
+        after_name.split_whitespace().nth(19)?.parse().ok()
+    }
 
     pub fn parent(pid: u32) -> Option<u32> {
         let stat =

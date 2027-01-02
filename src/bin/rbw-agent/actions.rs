@@ -96,6 +96,18 @@ pub async fn login(
         };
 
         let email = config_email().await?;
+        // said before the password is typed: nothing else running as the
+        // user can keep this prompt from showing it
+        let mut desc = format!("Log in to {host}");
+        if crate::gate::unverified_ssh_limits(&gate_index_file().await?)
+            .is_none()
+        {
+            desc.push_str(
+                "\n\nThe agent has no record of this vault and starts a \
+                 new one. Limits that were set for ssh keys and logins \
+                 are not kept.",
+            );
+        }
 
         let mut err_msg = None;
         'attempts: for i in 1_u8..=3 {
@@ -109,7 +121,7 @@ pub async fn login(
             let password = rbw::pinentry::getpin(
                 &config_pinentry().await?,
                 "Master Password",
-                &format!("Log in to {host}"),
+                &desc,
                 err.as_deref(),
                 environment,
                 true,
@@ -222,6 +234,20 @@ pub async fn login(
         }
     }
     if logs_in {
+        // the prompt could not know this: only the key shows whether a
+        // record is genuine
+        if state.lock().await.gate.take_replaced()
+            == Some(crate::gate::Replaced::Invalid)
+        {
+            let message = "rbw: the agent's record of this vault could not \
+                           be checked with the key of this login and was \
+                           replaced. the limits for ssh keys and logins \
+                           (ssh_keys, ssh_confirm_keys, ssh_confirm_logins, ssh_hosts) are back \
+                           at their defaults: set them again if you use \
+                           them";
+            log::warn!("{message}");
+            notify(Some(&mut *sock), message.to_string()).await;
+        }
         let _prompt = PROMPT.lock().await;
         set_up_yubikey(&state, environment, Some(&mut *sock)).await;
     }
@@ -1059,8 +1085,12 @@ pub async fn decrypt_cipher(
                 .await?
         {
             let res = authenticate(&state, environment, &prompt).await;
-            if let (Some(entry), Some(peer)) = (&prompt.entry, peer) {
-                state.lock().await.gate.remember(entry, peer, res.is_ok());
+            if let Some(peer) = peer {
+                state.lock().await.gate.remember(
+                    prompt.entry.as_deref(),
+                    peer,
+                    res.is_ok(),
+                );
             }
             res?;
         }
@@ -1126,19 +1156,27 @@ async fn needed_prompt(
         .and_then(|entry| index.name(entry))
         .cloned();
 
-    if let Some(entry) = &entry {
-        match peer.and_then(|peer| state.gate.answer(entry, peer)) {
-            Some(true) => return Ok(None),
-            Some(false) => {
-                return Err(anyhow::anyhow!(
-                    "not authorized to release secrets of this entry"
-                ))
-            }
-            None => {}
+    // also for values without an entry: the prompt can't tell them apart,
+    // so one answer is as good for the next as for the first, and `rbw
+    // list` would otherwise ask once for every new entry
+    match peer.and_then(|peer| state.gate.answer(entry.as_deref(), peer)) {
+        Some(true) => return Ok(None),
+        Some(false) => {
+            return Err(anyhow::anyhow!(
+                "not authorized to release {}",
+                if entry.is_some() {
+                    "secrets of this entry"
+                } else {
+                    "values that are not in the synced vault"
+                }
+            ))
         }
+        None => {}
+    }
+    if let Some(entry) = &entry {
         if let Some(peer) = peer {
             if state.gate.take_unlock(peer) {
-                state.gate.remember(entry, peer, true);
+                state.gate.remember(Some(entry), peer, true);
                 return Ok(None);
             }
         }
@@ -1209,7 +1247,8 @@ impl Requester {
     fn of(peer: Option<crate::sock::Peer>) -> Self {
         let Some(crate::sock::Peer { pid, .. }) = peer else {
             return Self {
-                name: "the ssh agent".to_string(),
+                // the system didn't say who is on the other end
+                name: "a process that could not be identified".to_string(),
                 chain: vec![],
             };
         };
@@ -2234,10 +2273,15 @@ pub async fn find_ssh_private_key(
         || format!("sign with the ssh key {fingerprint} {used_for}"),
         |login| format!("{login} with the ssh key {fingerprint}"),
     );
-    let purpose = printable(&purpose, 120);
+    // room for a machine, a user and a key, which are fingerprints of 50
+    // characters and a name of 40
+    let shown = printable(&purpose, 240);
+    // the unlock only stands in for a confirmation if its prompt said
+    // everything, the key included
     let confirmed =
-        unlock_state(state.clone(), &environment, peer, Some(&purpose), None)
-            .await?;
+        unlock_state(state.clone(), &environment, peer, Some(&shown), None)
+            .await?
+            && shown == purpose;
     // clients can ask for a signature with a key that was not listed
     let limits = ssh_limits(&state).await?;
     check_ssh_key_allowed(&limits, &fingerprint)?;

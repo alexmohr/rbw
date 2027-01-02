@@ -59,14 +59,10 @@ impl Peer {
 
     #[cfg(not(target_os = "macos"))]
     pub fn current(pid: u32) -> Option<Self> {
-        // field 22, the start time, counted from the end because the
-        // command name in field 2 can contain anything
-        let stat =
-            std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let after_name = stat.rsplit_once(')')?.1;
-        let generation =
-            after_name.split_whitespace().nth(19)?.parse().ok()?;
-        Some(Self { pid, generation })
+        Some(Self {
+            pid,
+            generation: crate::process::start(pid)?,
+        })
     }
 
     #[cfg(test)]

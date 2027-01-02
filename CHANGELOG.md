@@ -6,6 +6,20 @@
 
 * One ssh key entry that the agent cannot read, such as one of a newer type, no
   longer takes all other ssh keys away. It is skipped and logged.
+* After the first unlock, the agent refuses a later unlock with Touch ID or a
+  YubiKey that yields another key than the vault's.
+* `rbw login` says when it starts a new record of the vault, which puts
+  `ssh_keys`, `ssh_confirm_keys`, `ssh_confirm_logins` and `ssh_hosts` back at
+  their defaults.
+* The prompt that unlocks the vault for an ssh login no longer cuts off the
+  fingerprint of the key, and it only counts as the confirmation of that key if
+  it showed everything.
+* `rbw ssh-hosts add` compares with `known_hosts` files that ssh prints as
+  `~/...`, and fails for a path that it cannot resolve.
+* Values that are not in the synced vault ask for the master password once per
+  command and not once per value.
+* On FreeBSD, the agent can tell which process asks, which `rbw ssh-approve` and
+  the prompts need. Where it cannot, the prompts no longer name the ssh agent.
 
 ## [1.16.1] - 2026-12-29
 
