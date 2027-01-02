@@ -167,6 +167,8 @@ fn sign_rsa(
     )
     .map_err(ssh_agent_lib::error::AgentError::other)?;
 
+    // try_sign blinds with the system's random numbers, as long as the
+    // getrandom feature of rsa is on, which it is by default
     let (algorithm, signature) = if flags & SSH_AGENT_RSA_SHA2_512 != 0 {
         (
             "rsa-sha2-512",

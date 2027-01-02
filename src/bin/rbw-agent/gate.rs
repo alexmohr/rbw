@@ -9,6 +9,10 @@
 // the vault with the access token from the cache file) shows it as the name
 // of something else.
 //
+// Whether an entry asks for the master password is different: the server is
+// the source of truth for that mark, so a sync that shows the entry without
+// it lifts it. Only leaving the entry out of a sync does not.
+//
 // The record is kept on disk between runs, authenticated with a key derived
 // from the user's key, so the cache file, which anyone running as the user
 // can edit, is never trusted for this. A missing or invalid record is only
@@ -397,6 +401,19 @@ fn save(
     res.context("failed to save the gate index")
 }
 
+// why a login started a new record
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replaced {
+    Missing,
+    Invalid,
+}
+
+fn key_check(
+    keys: &rbw::locked::Keys,
+) -> anyhow::Result<hmac::Hmac<sha2::Sha256>> {
+    mac(keys, b"rbw-agent gate key check")
+}
+
 #[derive(Default)]
 pub struct Gate {
     index: Option<Index>,
@@ -405,12 +422,16 @@ pub struct Gate {
     pending: Option<Index>,
     // a login happened in this run: its sync may start a new record
     logged_in: bool,
+    // a mac of a constant under the keys that `index` was checked with
+    key_check: Option<Vec<u8>>,
+    replaced: Option<Replaced>,
     // an approval covers the other values of the same entry for the same
     // process for a moment, so that one `rbw get` asks once
     // a refusal is remembered the same way, or that `rbw get` would ask
     // again for every other value of the entry
+    // None stands for the values that are in no entry the agent knows
     grants: std::collections::HashMap<
-        (String, crate::sock::Peer),
+        (Option<String>, crate::sock::Peer),
         (std::time::Instant, bool),
     >,
     // processes whose request made the user type the master password to
@@ -435,16 +456,49 @@ impl Gate {
         self.logged_in = true;
     }
 
+    // fails unless these are the keys that the record in memory was
+    // checked with. the files that a fingerprint or a yubikey unlock, and
+    // the local copy of the vault, can be written by anything running as
+    // the user, so a later unlock may come up with a different key
+    fn same_key(&self, keys: &rbw::locked::Keys) -> bool {
+        self.key_check.as_ref().is_some_and(|expected| {
+            key_check(keys)
+                .is_ok_and(|mac| mac.verify_slice(expected).is_ok())
+        })
+    }
+
     pub fn ensure(
         &mut self,
         keys: &rbw::locked::Keys,
         file: &std::path::Path,
     ) -> anyhow::Result<&Index> {
+        if self.index.is_some() && !self.same_key(keys) {
+            if !self.logged_in {
+                return Err(anyhow::anyhow!(
+                    "this is not the key that the agent was unlocked with \
+                     before. if the master password or the account \
+                     changed, run `rbw login` again"
+                ));
+            }
+            // a login with another account or a new key starts over
+            self.index = None;
+        }
         if self.index.is_none() {
             let index =
                 match load(file, keys) {
                     Ok(Some(index)) => index,
-                    Ok(None) | Err(_) if self.logged_in => Index::default(),
+                    Ok(None) if self.logged_in => {
+                        self.replaced = Some(Replaced::Missing);
+                        Index::default()
+                    }
+                    Err(e) if self.logged_in => {
+                        log::warn!(
+                        "starting a new record of the vault, the old one \
+                         can't be used: {e:#}"
+                    );
+                        self.replaced = Some(Replaced::Invalid);
+                        Index::default()
+                    }
                     Ok(None) => {
                         return Err(anyhow::anyhow!(
                         "the agent has no trusted record of the vault. run \
@@ -459,9 +513,11 @@ impl Gate {
                          set the ssh settings again if you use them",
                     )),
                 };
+            self.key_check =
+                Some(key_check(keys)?.finalize().into_bytes().to_vec());
             self.index = Some(index);
-            self.logged_in = false;
         }
+        self.logged_in = false;
         // unwrap is safe because we just set it
         let index = self.index.as_mut().unwrap();
         if let Some(seen) = self.pending.take() {
@@ -470,6 +526,12 @@ impl Gate {
             }
         }
         Ok(index)
+    }
+
+    // set when a login started a new record, which also put the ssh limits
+    // back to their defaults. the user has to hear about that
+    pub fn take_replaced(&mut self) -> Option<Replaced> {
+        self.replaced.take()
     }
 
     // None before the first unlock: only the vault key shows that the
@@ -495,14 +557,14 @@ impl Gate {
     // and process
     pub fn answer(
         &mut self,
-        entry: &str,
+        entry: Option<&str>,
         peer: crate::sock::Peer,
     ) -> Option<bool> {
         let now = std::time::Instant::now();
         self.grants
             .retain(|_, (at, _)| now.duration_since(*at) < GRANT_TTL);
         self.grants
-            .get(&(entry.to_string(), peer))
+            .get(&(entry.map(str::to_string), peer))
             .map(|(_, ok)| *ok)
     }
 
@@ -550,12 +612,12 @@ impl Gate {
 
     pub fn remember(
         &mut self,
-        entry: &str,
+        entry: Option<&str>,
         peer: crate::sock::Peer,
         ok: bool,
     ) {
         self.grants.insert(
-            (entry.to_string(), peer),
+            (entry.map(str::to_string), peer),
             (std::time::Instant::now(), ok),
         );
     }
@@ -776,17 +838,71 @@ mod test {
     }
 
     #[test]
+    fn a_later_unlock_needs_the_same_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.json");
+        let limits = rbw::protocol::SshLimits {
+            ssh_confirm_logins: true,
+            ..Default::default()
+        };
+
+        let mut gate = Gate::default();
+        gate.logged_in();
+        gate.saw(&[]);
+        gate.ensure(&keys(1), &file).unwrap();
+        assert_eq!(gate.take_replaced(), Some(Replaced::Missing));
+        gate.set_ssh_limits(&keys(1), &file, limits.clone())
+            .unwrap();
+
+        // what a planted touch id or yubikey file could yield
+        assert!(gate.ensure(&keys(2), &file).is_err());
+        assert!(gate
+            .set_ssh_limits(
+                &keys(2),
+                &file,
+                rbw::protocol::SshLimits::default()
+            )
+            .is_err());
+        gate.ensure(&keys(1), &file).unwrap();
+        assert_eq!(gate.ssh_limits(), Some(&limits));
+        assert_eq!(gate.take_replaced(), None);
+
+        // a login with the same key keeps the record
+        gate.logged_in();
+        gate.ensure(&keys(1), &file).unwrap();
+        assert_eq!(gate.ssh_limits(), Some(&limits));
+        assert_eq!(gate.take_replaced(), None);
+
+        // one with a new key starts over, and says so
+        gate.logged_in();
+        gate.saw(&[]);
+        gate.ensure(&keys(2), &file).unwrap();
+        assert_eq!(gate.take_replaced(), Some(Replaced::Invalid));
+        assert_eq!(
+            gate.ssh_limits(),
+            Some(&rbw::protocol::SshLimits::default())
+        );
+        // the login is used up
+        assert!(gate.ensure(&keys(1), &file).is_err());
+    }
+
+    #[test]
     fn grants_are_per_entry_and_process() {
         let peer = crate::sock::Peer::for_test;
         let mut gate = Gate::default();
-        assert_eq!(gate.answer("a", peer(1, 1)), None);
-        gate.remember("a", peer(1, 1), true);
-        gate.remember("b", peer(1, 1), false);
-        assert_eq!(gate.answer("a", peer(1, 1)), Some(true));
-        assert_eq!(gate.answer("b", peer(1, 1)), Some(false));
-        assert_eq!(gate.answer("a", peer(2, 1)), None);
+        assert_eq!(gate.answer(Some("a"), peer(1, 1)), None);
+        gate.remember(Some("a"), peer(1, 1), true);
+        gate.remember(Some("b"), peer(1, 1), false);
+        assert_eq!(gate.answer(Some("a"), peer(1, 1)), Some(true));
+        assert_eq!(gate.answer(Some("b"), peer(1, 1)), Some(false));
+        assert_eq!(gate.answer(Some("a"), peer(2, 1)), None);
         // the same pid, but another process
-        assert_eq!(gate.answer("a", peer(1, 2)), None);
+        assert_eq!(gate.answer(Some("a"), peer(1, 2)), None);
+        // values without an entry have an answer of their own
+        assert_eq!(gate.answer(None, peer(1, 1)), None);
+        gate.remember(None, peer(1, 1), false);
+        assert_eq!(gate.answer(None, peer(1, 1)), Some(false));
+        assert_eq!(gate.answer(Some("a"), peer(1, 1)), Some(true));
 
         gate.unlocked_by(peer(1, 1));
         assert!(!gate.take_unlock(peer(1, 2)));
